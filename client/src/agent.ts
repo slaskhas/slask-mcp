@@ -195,13 +195,32 @@ export function createOpenAiClient({
 }
 
 /**
+ * Give every `type: "object"` schema a `properties` object (recursively).
+ * Some MCP tools omit it (e.g. `{"type":"object","additionalProperties":false}`);
+ * OpenAI tolerates that but Ollama rejects it with
+ * `500 JSON schema error at #: properties must be an object`.
+ */
+function withObjectProperties(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withObjectProperties);
+  if (node === null || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    out[k] = withObjectProperties(v);
+  }
+  if (out.type === "object" && (out.properties === null || typeof out.properties !== "object" || Array.isArray(out.properties))) {
+    out.properties = {};
+  }
+  return out;
+}
+
+/**
  * Convert the MCP `tools/list` tools into the OpenAI function-calling `tools`
  * array. The MCP `inputSchema` may carry a `$schema` key, which we strip to
  * avoid strict-mode surprises in OpenAI.
  */
 export function mcpToolsToOpenai(mcpTools: McpToolLike[]): OpenAiFunctionTool[] {
   const parametersFromSchema = (schema?: Record<string, unknown> | null) => {
-    const p: Record<string, unknown> = { ...(schema ?? {}) };
+    const p = withObjectProperties({ ...(schema ?? {}) }) as Record<string, unknown>;
     delete p.$schema;
     return p;
   };
