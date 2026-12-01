@@ -327,14 +327,17 @@ try {
 
   // ---- test5b: addJob one-shot — at valid/normalized, past & both rejected ----
   {
-    // a future one-shot is stored as a UTC-normalized `at`, with no `expr`
+    // a future one-shot is stored as a UTC-normalized `at`, with no `expr`;
+    // the date is computed relative to now so the test does not rot as real
+    // time passes (the old hardcoded "2026-12-01T09:30:00Z" went past)
     const fileOnce = join(workDir, "once.json");
-    const jobOnce = await addJob({ at: "2026-12-01T09:30:00Z", prompt: "run the report" }, fileOnce);
-    assert(jobOnce.at === "2026-12-01T09:30:00.000Z", `at normalized: ${jobOnce.at}`);
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const jobOnce = await addJob({ at: futureIso, prompt: "run the report" }, fileOnce);
+    assert(jobOnce.at === futureIso, `at normalized: ${jobOnce.at}`);
     assert(jobOnce.expr === undefined, `one-shot has no expr: ${jobOnce.expr}`);
     assert(jobOnce.prompt === "run the report", `prompt: ${jobOnce.prompt}`);
     const loadedOnce = await listJobs(fileOnce);
-    assert(loadedOnce[0].at === "2026-12-01T09:30:00.000Z", `persisted at: ${JSON.stringify(loadedOnce[0].at)}`);
+    assert(loadedOnce[0].at === futureIso, `persisted at: ${JSON.stringify(loadedOnce[0].at)}`);
     assert(loadedOnce[0].expr === undefined, `persisted no expr`);
 
     // a past one-shot is rejected and writes no file
@@ -363,7 +366,7 @@ try {
     {
       let err = "";
       try {
-        await addJob({ expr: "0 9 * * *", at: "2026-12-01T09:30:00Z", prompt: "both" }, join(workDir, "both.json"));
+        await addJob({ expr: "0 9 * * *", at: futureIso, prompt: "both" }, join(workDir, "both.json"));
       } catch (e) {
         err = e instanceof Error ? e.message : String(e);
       }

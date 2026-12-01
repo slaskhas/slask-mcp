@@ -403,7 +403,7 @@ bundled scripts are also shown in the startup banner and via the agent's
 
 ## File tools
 
-The client ships five **built-in** file tools that are always available to the
+The client ships six **built-in** file tools that are always available to the
 agent (they appear in the startup banner alongside server and skill tools):
 
 | Tool            | What it does                                             | Required args             |
@@ -412,6 +412,7 @@ agent (they appear in the startup banner alongside server and skill tools):
 | `grep_file`     | show only the lines of a file that match a pattern (regex, case-insensitive by default; line numbers, optional 0-3 lines of context, max 50 matches) — look inside a large file without reading it | `path`, `pattern`, optional `context`, `max_matches`, `ignore_case` |
 | `edit_file`     | atomic search-and-replace; never modifies unless it succeeds | `path`, `search`, `replace`, optional `replaceAll` |
 | `write_file`    | create or overwrite a file, or append with `append: true` (parent dirs created as needed) | `path`, `content`, optional `append` |
+| `download_file` | download a file from an HTTP/HTTPS URL into the launch directory — 50 MiB and 5 min limits; target written only after the full download completes | `url`, optional `path` |
 | `list_files`    | list a directory's entries — files and directories (directories end with `/`) — relative to the directory being listed; optional glob `pattern` (`*` never crosses `/`, `**` does, dotfiles match), `recursive: true` walks the whole tree, `max_count` bounds the result (default 100, cap 1000; the total found is always reported) | `path`, optional `pattern`, `recursive`, `max_count` |
 
 - **`read_file(path, offset?, bytes?)`** returns the file text, its total
@@ -438,6 +439,17 @@ agent (they appear in the startup banner alongside server and skill tools):
   created if it does not yet exist. Use the append mode to write a large file
   in chunks: one `write_file` call for the first chunk (default overwrite),
   then each following chunk with `append: true`.
+- **`download_file(url, path?)`** downloads a file from an HTTP or HTTPS URL
+  into the launch directory. The URL must use the `http` or `https` scheme —
+  anything else (e.g. `file://`) is refused before anything touches the disk.
+  The destination obeys the same sandbox rules as `write_file`: it must stay
+  inside the launch directory, parent directories are created as needed, and an
+  existing file is overwritten; omit `path` to use the filename from the URL.
+  Transfers are capped at 50 MiB (a declared `Content-Length` over the limit
+  is refused up front; a streamed body is aborted at the limit) and at 5
+  minutes. The target is written only after the full download has completed —
+  atomically renamed into place — so a failed download leaves no partial file
+  behind.
 - **`list_files(path[, pattern, recursive, max_count])`** lists a directory's
   entries — files and directories (directories end with `/`) — relative to the
   directory being listed. `pattern` is a glob over each entry's relative path:
@@ -451,7 +463,7 @@ agent (they appear in the startup banner alongside server and skill tools):
   truncation is visible. Symlinked subdirectories that resolve outside the
   launch directory are listed by name but never entered.
 
-**Sandbox (enforced in client code, not by the agent).** All five tools only
+**Sandbox (enforced in client code, not by the agent).** All six tools only
 touch paths under the **launch directory** — the directory where
 `slask-client` was started — and its subdirectories. Refused by the client,
 as model-actionable `ERROR calling …` feed-back:

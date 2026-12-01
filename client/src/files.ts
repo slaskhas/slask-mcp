@@ -1,5 +1,5 @@
 // files.ts — the client's built-in file tools: `read_file`, `grep_file`,
-// `edit_file`, `write_file`, `list_files`.
+// `edit_file`, `write_file`, `download_file`, `list_files`.
 //
 // All paths are resolved relative to the launch directory (the cwd where
 // `slask-client` started). Access is hard-sandboxed in client code — not by
@@ -23,11 +23,14 @@ import {
   readFile,
   readdir,
   realpath,
+  rm,
+  rename,
   stat,
   writeFile,
   appendFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
 
 import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
 
@@ -37,6 +40,7 @@ export const FILE_TOOL_NAMES: string[] = [
   "grep_file",
   "edit_file",
   "write_file",
+  "download_file",
   "list_files",
 ];
 
@@ -58,6 +62,21 @@ const MAX_GREP_LINE = 300; // chars kept per output line
  * model's own per-completion token limit bounds what it can emit anyway.
  */
 const MAX_EDIT_BYTES = 10_485_760; // 10 MiB
+
+/**
+ * Hard cap on `download_file` payloads, in bytes. Whether declared via a
+ * `Content-Length` header or counted while streaming, any download larger
+ * than this is rejected — and the target is never written — so no partial
+ * file is ever left behind.
+ */
+export const MAX_DOWNLOAD_BYTES = 52_428_800; // 50 MiB
+
+/**
+ * Hard timeout for `download_file` transfers (`AbortSignal.timeout`). A
+ * stalled connection would otherwise hang the agent turn forever; when it
+ * fires, the file is also not written.
+ */
+const MAX_DOWNLOAD_TIMEOUT_MS = 300_000; // 5 min
 
 /** Default `max_count` for `list_files` when the argument is omitted. */
 const DEFAULT_LIST_COUNT = 100;
@@ -357,6 +376,218 @@ export async function writeFileInBase(
     bytes: Buffer.byteLength(content, "utf8"),
     created: st === null,
     appended: append,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// download_file — fetch a file from an http/https URL into the sandbox
+// ---------------------------------------------------------------------------
+
+export interface FileDownloadResult {
+  path: string;
+  bytes: number;
+  url: string;
+  status: number;
+  contentType?: string;
+}
+
+/**
+ * Fallback destination filename when `download_file` is called with no
+ * `path`: the last non-empty segment of the URL path (with percent decoding
+ * applied; query and fragment are not part of the path), or `"download"`
+ * when the URL has no filename (e.g. a directory URL).
+ */
+function basenameOf(url: URL): string {
+  const segments = url.pathname.split("/");
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (seg === "") continue;
+    let name: string;
+    try {
+      name = decodeURIComponent(seg);
+    } catch {
+      name = seg;
+    }
+    if (name.length > 0) return name;
+  }
+  return "download";
+}
+
+/**
+ * Wrap a fetch failure in a model-actionable error. `AbortError` (from the
+ * `AbortSignal.timeout`) gets an explicit message; everything else carries
+ * the underlying message through.
+ */
+function downloadNetworkError(e: unknown, urlStr: string): Error {
+  if (e instanceof Error && e.name === "AbortError") {
+    return new Error(
+      "download from " +
+        urlStr +
+        " timed out after " +
+        MAX_DOWNLOAD_TIMEOUT_MS +
+        " ms; the file was not written",
+    );
+  }
+  const msg = e instanceof Error ? e.message : String(e);
+  return new Error("network error downloading from " + urlStr + ": " + msg);
+}
+
+/**
+ * Download a file from an http/https URL and save it under the sandbox at
+ * `path` (relative to the launch directory, must not escape it — same two
+ * layer guard as `write_file`: string level and symlink level). Parent
+ * directories are created as needed; an existing file at `path` is
+ * overwritten. Omit `path` and the filename is taken from the URL.
+ *
+ * The payload is streamed to a hidden temporary file in the target's
+ * directory and atomically renamed onto the target only after a complete,
+ * successful download (2xx status, size within the cap). On any failure —
+ * bad status, network error, size cap, timeout, sandbox escape — the target
+ * is left untouched (absent, or with its previous contents) and a
+ * model-actionable error is thrown.
+ */
+export async function downloadFileInBase(
+  baseDir: string,
+  rawUrl: unknown,
+  rawPath?: unknown,
+): Promise<FileDownloadResult> {
+  const urlStr = String(rawUrl ?? "").trim();
+  if (urlStr === "") {
+    throw new Error("url is required");
+  }
+  let url: URL;
+  try {
+    url = new URL(urlStr);
+  } catch {
+    throw new Error("not a valid URL: " + urlStr);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(
+      "only http and https URLs are supported (got " + url.protocol + ")",
+    );
+  }
+
+  // Destination: relative to the launch directory, must not escape it
+  // (same two layers as write_file). Omitted `path` → filename from URL.
+  const relPath = String(rawPath ?? "").trim();
+  const abs = resolveInBase(
+    baseDir,
+    relPath === "" ? basenameOf(url) : relPath,
+  );
+  const rel = relOf(baseDir, abs);
+  if (resolve(baseDir) === abs) {
+    throw new Error(
+      "the launch directory itself is not a writable file target",
+    );
+  }
+  const st = await stat(abs).catch(() => null);
+  if (st !== null && st.isDirectory()) {
+    throw new Error(rel + " is a directory");
+  }
+  await resolveExistingInBase(baseDir, abs);
+  const realParent = await resolveExistingInBase(baseDir, dirname(abs));
+  await mkdir(realParent, { recursive: true });
+
+  const signal = AbortSignal.timeout(MAX_DOWNLOAD_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      signal,
+      headers: { "user-agent": "slask-mcp-client" },
+    });
+  } catch (e) {
+    throw downloadNetworkError(e, urlStr);
+  }
+
+  // Declared size over cap → refuse before the transfer starts.
+  const cl = res.headers?.get("content-length");
+  const declared =
+    cl === undefined || cl === "" ? null : Number(cl);
+  if (declared !== null && declared > MAX_DOWNLOAD_BYTES) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(
+      "download from " +
+        urlStr +
+        " is declared " +
+        declared +
+        " bytes, larger than the " +
+        MAX_DOWNLOAD_BYTES +
+        " byte limit; the file was not written",
+    );
+  }
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(
+      "download failed: HTTP " +
+        res.status +
+        (res.statusText === "" ? "" : " " + res.statusText) +
+        " from " +
+        urlStr,
+    );
+  }
+
+  const tmp = abs + ".slask-part." + randomBytes(8).toString("hex");
+  const fh = await open(tmp, "w").catch((e) => {
+    void rm(tmp).catch(() => {});
+    throw e;
+  });
+
+  const reader = res.body?.getReader();
+  if (reader === undefined) {
+    await fh.close().catch(() => {});
+    await rm(tmp).catch(() => {});
+    throw new Error("download from " + urlStr + " had no response body");
+  }
+
+  let written = 0;
+  let fail: Error | null = null;
+  try {
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      const chunk = part.value;
+      if (chunk === undefined || chunk.length === 0) break;
+      if (written + chunk.length > MAX_DOWNLOAD_BYTES) {
+        fail = new Error(
+          "download from " +
+            urlStr +
+            " exceeded the " +
+            MAX_DOWNLOAD_BYTES +
+            " byte limit; the file was not written",
+        );
+        break;
+      }
+      await fh.write(chunk);
+      written += chunk.length;
+    }
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      fail = new Error(
+        "download from " +
+          urlStr +
+          " timed out after " +
+          MAX_DOWNLOAD_TIMEOUT_MS +
+          " ms; the file was not written",
+      );
+    } else {
+      fail = e instanceof Error ? e : new Error(String(e));
+    }
+  } finally {
+    await res.body?.cancel().catch(() => {});
+    await fh.close().catch(() => {});
+  }
+  if (fail !== null) {
+    await rm(tmp).catch(() => {});
+    throw fail;
+  }
+  await rename(tmp, abs);
+  return {
+    path: rel,
+    bytes: written,
+    url: urlStr,
+    status: res.status,
+    contentType: res.headers?.get("content-type") ?? undefined,
   };
 }
 
@@ -771,6 +1002,40 @@ export function fileTools(): OpenAiFunctionTool[] {
     {
       type: "function",
       function: {
+        name: "download_file",
+        description:
+          "Download a file from an http or https URL into the launch " +
+          "directory and save it at `path` (relative to the launch " +
+          "directory; parent directories are created as needed; an existing " +
+          "file at `path` is overwritten). Omit `path` to name the file from " +
+          "the URL: the destination filename is the last non-empty segment of " +
+          "the URL's path (or `download` if there is no segment). Only http " +
+          "and https URLs are accepted; downloads are capped at 50 MiB and a " +
+          "5 min timeout, and the target is written only once the download " +
+          "completes fully — on failure nothing is written. " +
+          note,
+        parameters: {
+          type: "object",
+          properties: {
+            url: {
+              type: "string",
+              description: "http or https URL of the file to download",
+            },
+            path: {
+              type: "string",
+              description:
+                "relative destination path under the launch directory (parent " +
+                "directories are created; an existing file is overwritten); " +
+                "omitted = filename taken from the URL",
+            },
+          },
+          required: ["url"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
         name: "list_files",
         description:
           "List the entries of a directory under the launch directory: files " +
@@ -824,11 +1089,17 @@ export function fileSystemBlock(): string {
     "text file, optionally a byte range via `offset` and `bytes`), `grep_file` " +
     "(show only the lines of a file matching a pattern — use it to look inside a " +
     "large file), `edit_file` " +
-    "(atomic search-and-replace), and `write_file` (create or overwrite a file, " +
+    "(atomic search-and-replace), `write_file` (create or overwrite a file, " +
     "or append to it with `append: true`; parent directories are created as " +
-    "needed). They are sandboxed to the directory you were launched in and its " +
-    "subdirectories; any path that would leave it (absolute, `..`, or symlink) " +
-    "is rejected by the client. To write a large file in chunks, call " +
+    "needed), and `download_file` (fetch a file from an http or https URL into " +
+    "the sandbox: `url` is the source, `path` is the relative destination " +
+    "(parent directories are created, an existing file is overwritten, and an " +
+    "omitted `path` uses the URL's filename); the target is written only once " +
+    "the download completes fully — a failure leaves no partial file — and " +
+    "downloads are capped at 50 MiB and 5 min). They are sandboxed to the " +
+    "directory you were launched in and its subdirectories; any path that " +
+    "would leave it (absolute, `..`, or symlink) is rejected by the client. " +
+    "To write a large file in chunks, call " +
     "`write_file` once to start the file (the default overwrite is fine for the " +
     "first chunk), then send each further chunk with `append: true`. To read a " +
     "large file, use `read_file` byte ranges and continue from the `next " +
@@ -911,6 +1182,20 @@ export async function callFileTool(
         r.appended
           ? "appended " + r.bytes + " bytes to " + r.path + (r.created ? " (new file)" : "")
           : "wrote " + r.bytes + " bytes to " + r.path + (r.created ? " (new file)" : "");
+      break;
+    }
+    case "download_file": {
+      const r = await downloadFileInBase(baseDir, args.url, args.path);
+      text =
+        "downloaded " +
+        r.bytes +
+        " bytes to " +
+        r.path +
+        (r.contentType ? " (" + r.contentType + ")" : "") +
+        " (HTTP " +
+        r.status +
+        ") from " +
+        r.url;
       break;
     }
     case "list_files": {

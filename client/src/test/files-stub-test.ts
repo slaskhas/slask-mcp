@@ -6,6 +6,7 @@
 // to `outside` are the escape vector. Mirrors the skills-stub patterns:
 // `assert/strict`, a `thrown` helper for async rejections, `tmpdir()` workspaces.
 import assert from "node:assert/strict";
+import http from "node:http";
 import {
   mkdir,
   readFile,
@@ -19,10 +20,12 @@ import { join } from "node:path";
 import type { CallToolResult } from "../types.js";
 import {
   callFileTool,
+  downloadFileInBase,
   editFileInBase,
   fileTools,
   globToRegExp,
   listFilesInBase,
+  MAX_DOWNLOAD_BYTES,
   resolveExistingInBase,
   resolveInBase,
   readFileInBase,
@@ -294,19 +297,27 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
 }
 
 // ---------------------------------------------------------------------------
-// 6. fileTools(): 5 tools, names, required arrays, non-empty descriptions ----
+// 6. fileTools(): 6 tools, names, required arrays, non-empty descriptions ----
 // ---------------------------------------------------------------------------
 {
   const tools = fileTools();
-  assert(tools.length === 5, String(tools.length));
+  assert(tools.length === 6, String(tools.length));
   const byName = new Map(tools.map((t) => [t.function.name, t]));
-  for (const n of ["read_file", "grep_file", "edit_file", "write_file", "list_files"]) {
+  for (const n of [
+    "read_file",
+    "grep_file",
+    "edit_file",
+    "write_file",
+    "download_file",
+    "list_files",
+  ]) {
     assert(byName.has(n), n);
   }
   const req = (t: any) => JSON.stringify(t.function.parameters.required);
   assert(req(byName.get("read_file")!) === JSON.stringify(["path"]));
   assert(req(byName.get("edit_file")!) === JSON.stringify(["path", "search", "replace"]));
   assert(req(byName.get("write_file")!) === JSON.stringify(["path", "content"]));
+  assert(req(byName.get("download_file")!) === JSON.stringify(["url"]));
   assert(req(byName.get("list_files")!) === JSON.stringify(["path"]));
   const rp = (byName.get("read_file")!.function.parameters) as any;
   assert(rp.properties.path.type === "string", "read_file.path should be a string");
@@ -319,13 +330,16 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   assert(lp.properties.pattern.type === "string", "list_files.pattern should be a string");
   assert(lp.properties.recursive.type === "boolean", "list_files.recursive should be a boolean");
   assert(lp.properties.max_count.type === "integer", "list_files.max_count should be an integer");
+  const dp = (byName.get("download_file")!.function.parameters) as any;
+  assert(dp.properties.url.type === "string", "download_file.url should be a string");
+  assert(dp.properties.path.type === "string", "download_file.path should be a string");
   for (const t of tools) {
     assert(t.type === "function", t.function.name);
     const d = t.function.description;
     assert(typeof d === "string" && d.length > 0, t.function.name);
     assert(d.includes("launch directory"), t.function.name);
   }
-  console.log("PASS test6 — fileTools() shape (five tools)");
+  console.log("PASS test6 — fileTools() shape (six tools)");
 }
 
 // ---------------------------------------------------------------------------
@@ -665,6 +679,138 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   );
 
   console.log("PASS test12 — list_files errors + router headers");
+}
+
+// ---------------------------------------------------------------------------
+// 13. download_file: local HTTP server — happy path, redirect, refusals,
+//     declared vs streamed size caps, router text ----------------------------
+{
+  const payload = "slask-mcp-download-test-payload-".repeat(500);
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/served.bin") {
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(payload.length),
+      });
+      res.end(payload);
+    } else if (req.url === "/redirect") {
+      res.writeHead(302, { location: "/served.bin" });
+      res.end();
+    } else if (req.url === "/declared-big") {
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(MAX_DOWNLOAD_BYTES * 2),
+      });
+      res.end("");
+    } else if (req.url === "/big") {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(Buffer.alloc(MAX_DOWNLOAD_BYTES + 1));
+    } else {
+      res.writeHead(404, { "content-type": "text/plain" });
+      res.end("nope");
+    }
+  });
+  server.on("clientError", () => {});
+  const port = await new Promise<number>((resolve, reject) => {
+    server.on("error", reject);
+    server.listen({ port: 0, host: "127.0.0.1" }, () => {
+      const addr = server.address();
+      if (typeof addr === "object" && addr !== null) {
+        resolve(addr.port);
+      } else {
+        reject(
+          new Error(
+            "expected an AddressInfo from server.address(), got a string: " +
+              addr,
+          ),
+        );
+      }
+    });
+  });
+  const base = "http://127.0.0.1:" + port;
+
+  // Happy path: nested parent directories created, bytes preserved
+  const r = await downloadFileInBase(root, base + "/served.bin", "dl/nested/a.bin");
+  assert(r.path === "dl/nested/a.bin", r.path);
+  assert(r.bytes === payload.length, String(r.bytes));
+  assert(r.status === 200, String(r.status));
+  assert((await disk(join(root, "dl/nested/a.bin"))) === payload, "payload corrupted");
+
+  // Router text (via callFileTool) — exact format match
+  const t = textOf(
+    await callFileTool(root, "download_file", {
+      url: base + "/served.bin",
+      path: "dl/router.bin",
+    }),
+  );
+  assert(
+    t ===
+      "downloaded " +
+        payload.length +
+        " bytes to dl/router.bin (application/octet-stream) (HTTP 200) from " +
+        base +
+        "/served.bin",
+    t,
+  );
+
+  // Omitted path: filename derived from the URL
+  await downloadFileInBase(root, base + "/served.bin");
+  assert((await disk(join(root, "served.bin"))) === payload, "derived name failed");
+
+  // Redirect followed
+  await downloadFileInBase(root, base + "/redirect", "dl/red.bin");
+  assert((await disk(join(root, "dl/red.bin"))) === payload, "redirect failed");
+
+  // 404: actionable error, nothing written
+  const m404 = await thrown(() => downloadFileInBase(root, base + "/missing", "dl/missing.bin"));
+  assert(/HTTP 404/.test(m404), m404);
+  assert((await disk(join(root, "dl/missing.bin")).catch(() => "")) === "", "no partial file");
+
+  // Destination sandboxing (same contract as the other file tools)
+  const mAbs = await thrown(() => downloadFileInBase(root, base + "/served.bin", "/etc/passwd"));
+  assert(/absolute paths are not allowed/.test(mAbs), mAbs);
+  const mEsc = await thrown(() => downloadFileInBase(root, base + "/served.bin", "../dl-outside.bin"));
+  assert(/escapes the launch directory/.test(mEsc), mEsc);
+  const mLaunch = await thrown(() => downloadFileInBase(root, base + "/served.bin", "."));
+  assert(/launch directory itself/.test(mLaunch), mLaunch);
+  const mDir = await thrown(() => downloadFileInBase(root, base + "/served.bin", "bigroot"));
+  assert(/is a directory/.test(mDir), mDir);
+  await symlink(join(outside, "outside.txt"), join(root, "dl-link"));
+  const mLink = await thrown(() => downloadFileInBase(root, base + "/served.bin", "dl-link"));
+  assert(/escapes the launch directory \(symlink\)/.test(mLink), mLink);
+  await rm(join(root, "dl-link"));
+
+  // URL scheme + validity
+  const mFile = await thrown(() => downloadFileInBase(root, "file://" + join(root, "notes.txt")));
+  assert(/only http and https/.test(mFile), mFile);
+  const mFtp = await thrown(() => downloadFileInBase(root, "ftp://example.com/f.txt"));
+  assert(/only http and https/.test(mFtp), mFtp);
+  const mBad = await thrown(() => downloadFileInBase(root, "not a url at all"));
+  assert(/not a valid URL/.test(mBad), mBad);
+  const mEmpty = await thrown(() => downloadFileInBase(root, "   "));
+  assert(/url is required/.test(mEmpty), mEmpty);
+
+  // Size caps: declared (Content-Length) and streamed — no partial file left
+  const mDecl = await thrown(() => downloadFileInBase(root, base + "/declared-big", "dl/declared.bin"));
+  assert(/is declared/.test(mDecl), mDecl);
+  const mBig = await thrown(() => downloadFileInBase(root, base + "/big", "dl/big.bin"));
+  assert(/exceeded the.*byte limit/.test(mBig), mBig);
+  assert((await disk(join(root, "dl/declared.bin")).catch(() => "")) === "", "declared-cap partial left behind");
+  assert((await disk(join(root, "dl/big.bin")).catch(() => "")) === "", "streamed-cap partial left behind");
+
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => {
+      reject(new Error("server close timed out"));
+    }, 5000);
+    server.once("close", () => {
+      clearTimeout(t);
+      resolve();
+    });
+    server.close();
+  });
+
+  console.log("PASS test13 — download_file (happy path, redirect, refusals, size caps)");
 }
 
 await rm(root, { recursive: true, force: true });
