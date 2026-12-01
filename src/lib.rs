@@ -60,10 +60,17 @@ struct SearchResult {
     query: String,
     /// Total number of tools the server advertises (`matched` when the query
     /// is empty).
+    #[schemars(schema_with = "non_negative_integer")]
     total: usize,
     /// Tools whose name or description contains the query (case-insensitive
     /// substring), sorted by name.
     matched: Vec<SearchMatch>,
+}
+
+/// schemars tags `usize` with the non-standard format `"uint"`, which JSON
+/// Schema validators in clients warn about; emit a plain integer instead.
+fn non_negative_integer(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "type": "integer", "minimum": 0 })
 }
 
 #[derive(Clone)]
