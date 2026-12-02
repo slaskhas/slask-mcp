@@ -27,13 +27,21 @@ the model reads to decide whether to use it.
 4. **Implement in small coherent edits.** One logical change per edit. Match the
    file's indentation, style, and error-handling; do not "clean up" unrelated
    code while you are here. Prefer `edit_file` (targeted) over `write_file`;
-   use `append_file` when adding to a large file.
-5. **Verify and prove it.** Run the check from `references/commands.md`
-   (typecheck plus the relevant tests) and show the relevant output. Do not
-   claim success without running it; on failure, fix and re-run.
-6. **Commit.** Load the `example` skill (`invoke_skill` name `example`) for
-   message format: imperative subject under 50 chars, one logical change per
-   commit, and the attribution line.
+   use `write_file` in append mode (`append: true`) when adding to a large file.
+5. **Verify and prove it.** When `run_shell` is available, use it for the checks
+   in `references/commands.md` (typecheck, build, then the relevant tests). The
+   command runs in a disposable Docker sandbox with the launch directory
+   mounted at `/workspace`; Docker must be running. Show the relevant output
+   and never claim success without running the checks. On failure, fix and
+   re-run. If `run_shell` or Docker is unavailable, report the checks as unrun
+   and give the user the exact commands to run instead of implying they passed.
+6. **Commit only when requested or clearly required by the established
+   workflow.** When committing, load the `example` skill (`invoke_skill` name
+   `example`) for message format: imperative subject under 50 chars, one logical
+   change per commit, and the attribution line. If Git is unavailable, leave the
+   changes uncommitted, provide the commands needed to commit them, and state
+   that no commit was created. Otherwise leave changes uncommitted and
+   summarize them.
 
 ## Repo-specific
 
