@@ -1,0 +1,30 @@
+# Commands and conventions
+
+Run these from the project root (the directory you were launched from).
+
+## Checks
+
+- **Typecheck** (fast, no emit): `npm run typecheck`
+- **Build**: `npm run build` (writes `dist/`; everything ships as compiled
+  ESM — run from `dist`, not `src`)
+- **Test**: `npm run build && npm test` (tests are in `src/test` but are *run*
+  from `dist/test/*.js`, so a build is required first; a bare `npm test` on a
+  stale build tests the wrong code)
+- **Area tests**: `npm run test:skills`, `test:ralph`, …; **full suite**:
+  `npm run test:all`
+- After a change, run typecheck plus the tests that cover the touched area, then
+  build to confirm nothing is left behind.
+
+## Conventions
+
+- **Runtime / style**: Node ≥ 20, ESM, strict TypeScript. Source lives in
+  `src/`; tests are `src/test/*-stub-test.ts`, executed as `dist/test/*.js`.
+- **Built-in tool house pattern** (for the client itself): a tool object in its
+  `*Tools()` function + one name to its `*_TOOL_NAMES` array + a *one-line*
+  entry in the matching system prompt block. Never re-explain the tool's
+  parameters or usage in a system prompt block — those live in the tool schema
+  and are sent with every request. A block is only a name list, global rules,
+  and guidance absent from every schema.
+- **Tests are stub-based**: `*-stub-test.ts` tests set up a throwaway temp
+  directory with synthetic fixtures (synthetic skills, a stubbed agent), not
+  the real repo state, so they must stay fast and dependency-free.

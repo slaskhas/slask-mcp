@@ -12,7 +12,9 @@ import { runAgentTurn, SYSTEM_PROMPT } from "../agent.js";
 import type { CallToolResult } from "../types.js";
 import {
   discoverSkills,
+  discoverAllSkills,
   userSkillsDir,
+  clientSkillsDir,
   invokeSkill,
   loadSkill,
   locateScript,
@@ -642,6 +644,47 @@ const alpha = skills.find((s) => s.name === "alpha")!;
   assert(userSkillsDir()!.endsWith(join(".agents", "skills")), "default dir");
   if (saved !== undefined) process.env.SLASK_USER_SKILLS_DIR = saved;
   console.log("PASS test14 — user-level skills dir, project precedence, env override");
+}
+
+// ---- 15. clientSkillsDir() resolves the bundled skills, and discovery
+//     falls back to them from any launch cwd -------------------------------
+{
+  const bundled = clientSkillsDir();
+  assert(bundled && bundled.endsWith("skills"), `clientSkillsDir: ${String(bundled)}`);
+  const fromEmptyRoot = join(tmpdir(), `no-bundled-xxx-${Date.now()}`);
+  const bundledSkills = await discoverSkills(fromEmptyRoot, [bundled]);
+  const bundledNames = bundledSkills.map((s) => s.name).sort();
+  assert(bundledNames.includes("code"), `bundled 'code' missing: ${bundledNames.join(",")}`);
+  assert(
+    bundledNames.includes("example"),
+    `bundled 'example' missing: ${bundledNames.join(",")}`
+  );
+  assert(
+    bundledNames.includes("ralph"),
+    `bundled 'ralph' missing: ${bundledNames.join(",")}`
+  );
+  assert(bundledNames.includes("prd"), `bundled 'prd' missing: ${bundledNames.join(",")}`);
+  console.log("PASS test15a — clientSkillsDir + bundled skill discovery:", bundledNames.join(" "));
+
+  // discoverAllSkills falls back to the bundled dir when launched *outside*
+  // the client repo and user-level skills are disabled.
+  const outsideRoot = join(tmpdir(), `all-skills-outside-${Date.now()}`);
+  const savedUser = process.env.SLASK_USER_SKILLS_DIR;
+  process.env.SLASK_USER_SKILLS_DIR = "";
+  try {
+    const all = await discoverAllSkills(outsideRoot);
+    assert(
+      all.some((s) => s.name === "code"),
+      `discoverAllSkills missing bundled 'code': ${all.map((s) => s.name).join(",") || "(none)"}`
+    );
+    console.log(
+      "PASS test15b — discoverAllSkills falls back to bundled:",
+      all.map((s) => s.name).join(" ")
+    );
+  } finally {
+    if (savedUser === undefined) delete process.env.SLASK_USER_SKILLS_DIR;
+    else process.env.SLASK_USER_SKILLS_DIR = savedUser;
+  }
 }
 
 await rm(root, { recursive: true, force: true });

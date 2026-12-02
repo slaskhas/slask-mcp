@@ -34,7 +34,8 @@
 import { spawn } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
 
@@ -157,6 +158,25 @@ export function userSkillsDir(): string | null {
 }
 
 /**
+ * The client's own bundled skills directory (`<client root>/skills`). This is
+ * the fallback source so the shipped skills (`code`, `example`, `prd`, `ralph`)
+ * are discovered from *any* launch cwd — not only when running from within the
+ * client repo. It is resolved relative to this file, which lives one level
+ * below the client root in both `src/` (TS source) and `dist/` (compiled), so
+ * `resolve(dirname(here), "..")` is the client root either way. Returns `null`
+ * if it cannot be resolved (keeps discovery best-effort, mirroring `userSkillsDir`).
+ */
+export function clientSkillsDir(): string | null {
+  try {
+    const here = fileURLToPath(import.meta.url);
+    const clientRoot = resolve(dirname(here), "..");
+    return join(clientRoot, "skills");
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Discover skills: every `<dir>/<name>/SKILL.md` in `<root>/skills` and then in
  * each of `extraDirs` (e.g. the user-level dir), best-effort (a missing
  * directory contributes nothing, mirroring the missing-default mcp.json
@@ -203,10 +223,21 @@ export async function discoverSkills(
   return results;
 }
 
-/** Skills for the current launch directory plus the user-level directory. */
+/**
+ * Skills for the current launch directory, the user-level directory, and the
+ * client's own bundled skills. `discoverSkills` scans in the given order and
+ * dedupes by name, so priority is project > user > bundled: a project skill of
+ * the same name wins over a user one, which in turn wins over a bundled one.
+ * Re-scanning the client repo's `skills/` (when launched from inside the repo)
+ * is harmless — the project scan already claims those names in the `seen` set.
+ */
 export function discoverAllSkills(root: string): Promise<Skill[]> {
   const user = userSkillsDir();
-  return discoverSkills(root, user === null ? [] : [user]);
+  const bundled = clientSkillsDir();
+  const extra: string[] = [];
+  if (user) extra.push(user);
+  if (bundled) extra.push(bundled);
+  return discoverSkills(root, extra);
 }
 
 /**
