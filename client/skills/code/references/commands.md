@@ -1,6 +1,10 @@
 # Commands and conventions
 
-Run these from the project root (the directory you were launched from).
+Run these from the project root (the directory you were launched from) via
+the `run_shell` tool, which executes them in the Docker sandbox with the
+project mounted at `/workspace`. The same relative paths work inside the
+container. Docker must be installed and running; if it is not, report the
+checks as unrun rather than claiming success.
 
 ## Checks
 
