@@ -1085,32 +1085,13 @@ export function fileTools(): OpenAiFunctionTool[] {
 /** System-prompt paragraph for the file tools (tools are always available). */
 export function fileSystemBlock(): string {
   return (
-    "\n\nFile access: you have built-in file tools — `read_file` (inspect a " +
-    "text file, optionally a byte range via `offset` and `bytes`), `grep_file` " +
-    "(show only the lines of a file matching a pattern — use it to look inside a " +
-    "large file), `edit_file` " +
-    "(atomic search-and-replace), `write_file` (create or overwrite a file, " +
-    "or append to it with `append: true`; parent directories are created as " +
-    "needed), and `download_file` (fetch a file from an http or https URL into " +
-    "the sandbox: `url` is the source, `path` is the relative destination " +
-    "(parent directories are created, an existing file is overwritten, and an " +
-    "omitted `path` uses the URL's filename); the target is written only once " +
-    "the download completes fully — a failure leaves no partial file — and " +
-    "downloads are capped at 50 MiB and 5 min). They are sandboxed to the " +
-    "directory you were launched in and its subdirectories; any path that " +
-    "would leave it (absolute, `..`, or symlink) is rejected by the client. " +
-    "To write a large file in chunks, call " +
-    "`write_file` once to start the file (the default overwrite is fine for the " +
-    "first chunk), then send each further chunk with `append: true`. To read a " +
-    "large file, use `read_file` byte ranges and continue from the `next " +
-    "offset` the result reports. Use `edit_file` for targeted changes. " +
-    "`list_files` lists a directory's entries — files and directories (directories " +
-    "end with `/`) — relative to the directory being listed; `pattern` is a glob " +
-    "over each entry's relative path where `*` never crosses `/` (dotfiles match) " +
-    "and `**` does (`**/*.ts` finds `.ts` at any depth); `recursive: true` walks " +
-    "the whole tree from `path`; `max_count` bounds the result (default 100, " +
-    "cap 1000) and the total found is always reported; symlinked subdirectories " +
-    "outside the base are listed but never entered."
+    "\n\nFile access: six built-in file tools — `read_file`, `grep_file`, " +
+    "`edit_file`, `write_file`, `download_file`, `list_files`. They are " +
+    "sandboxed to the directory you were launched in and its subdirectories; " +
+    "any path that would leave it (absolute, `..`, or symlink) is rejected by " +
+    "the client. Each tool's schema lists its parameters, limits, and how to " +
+    "use it: large files go through `read_file` byte ranges, `write_file` with " +
+    "`append: true` per chunk, and `edit_file` for targeted changes."
   );
 }
 
