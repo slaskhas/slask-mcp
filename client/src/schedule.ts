@@ -883,23 +883,15 @@ export async function callScheduleTool(
 /** The system-prompt paragraph advertising the schedule tools (always available). */
 export function scheduleSystemBlock(): string {
   return (
-    "\n\nSchedule management: you have built-in schedule tools — `schedule_list` " +
-    "(list jobs, with each job's full UUID id), `schedule_add` (create a job), " +
-    "`schedule_update` (change a job by its full id), and `schedule_remove` " +
-    "(delete a job by id). A job is either *recurring* (provide a 5-field cron " +
-    "`expr` — the prompt fires on every match) or *one-shot* (provide an ISO " +
-    "date/time `at` — e.g. \"2026-10-20T09:30:00Z\" — and the prompt fires exactly " +
-    "once, at that time). Exactly one of `expr`/`at` is required on `schedule_add`; " +
-    "`schedule_update` may change the expr, at, prompt, or `modelId` of an existing " +
-    "job (at least one must be given; expr and at are mutually exclusive). `modelId` " +
-    "is an optional models.json selection (`provider/id`), validated against the file " +
-    "in the launch cwd (unknown selections fail with the available provider/id list); " +
-    "without it a job's runs use the file's default model. Each firing runs the prompt " +
-    "through the agent exactly like a manual `slask-client --prompt` one-shot run. " +
-    "Jobs only fire while the `slask-client schedule` daemon is running; changes to " +
-    "a job take effect within ~15 s without a restart. When the user asks for a " +
-    "recurring reminder/task, convert the requested time into a standard 5-field cron " +
-    "expression (e.g. '9am daily' -> `0 9 * * *`); when they ask for a single run at a " +
-    "specific date/time, use `at`."
+    "\n\nSchedule management: four built-in schedule tools — `schedule_list`, " +
+    "`schedule_add`, `schedule_update`, `schedule_remove` — manage jobs whose " +
+    "runs execute a prompt exactly like a manual `slask-client --prompt` one-shot " +
+    "run. Each tool's schema lists its parameters: recurring jobs take a 5-field " +
+    "cron `expr`, one-shots an ISO date/time `at`, and exactly one of the two " +
+    "must be given. When the user asks for a recurring reminder/task, convert the " +
+    "requested time into a standard 5-field cron expression (e.g. '9am daily' -> " +
+    "`0 9 * * *`); when they ask for a single run at a specific date/time, use " +
+    "`at`. Jobs only fire while the `slask-client schedule` daemon is running; " +
+    "changes take effect within ~15 s without a restart."
   );
 }
