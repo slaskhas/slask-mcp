@@ -477,6 +477,37 @@ The tools never touch the parent directory, any upstream directory, or
 neighbouring folders — and since this check is in `src/files.ts`, no prompt
 engineering or model "good behaviour" can weaken it.
 
+## Sandboxed shell (`run_shell`)
+
+The chat agent also has a **`run_shell`** tool for builds, tests, linters, and
+other project commands. It does **not** execute on the host. Each call starts a
+disposable Docker container (`docker run --rm`) with:
+
+- the launch directory bind-mounted read-write at `/workspace` (the only host
+  path visible to the command);
+- no network by default, no host environment variables or credentials, and no
+  Docker socket;
+- a read-only root filesystem, a small writable `/tmp`, all capabilities
+  dropped, `no-new-privileges`, and a non-root user;
+- memory, CPU, PID, and wall-clock limits;
+- bounded stdout/stderr and the command's exit code returned to the model.
+
+The default image, `slask-sandbox:latest`, is built from
+[`docker/sandbox/Dockerfile`](docker/sandbox/Dockerfile) (node 22, python 3,
+git, jq, ripgrep, make, a C toolchain). Build it once with
+`npm run sandbox:build`; edit the Dockerfile to add tools and rebuild. Set
+`SLASK_SANDBOX_IMAGE` to use a different image.
+
+Shell syntax (`&&`, pipes, redirects) works inside the container. The image and
+limits are configured by the user through `SLASK_SANDBOX_*` variables (see
+`.env.example`), never by the model. Docker must be installed and running; if
+it is not, the tool reports that the command could not run rather than falling
+back to the host shell.
+
+`run_shell` is available in normal chat and one-shot runs. It is deliberately
+**not** available to Ralph iterations: workers use the existing allow-listed
+`run_command`, and checkers remain read-only.
+
 ## Saved session state
 
 The interactive chat remembers your last `/model` choice and `/verbose`

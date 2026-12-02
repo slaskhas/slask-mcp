@@ -52,6 +52,12 @@ import {
   fileTools,
 } from "./files.js";
 import {
+  SANDBOX_TOOL_NAMES,
+  callSandboxTool,
+  sandboxSystemBlock,
+  sandboxTool,
+} from "./sandbox.js";
+import {
   addJob,
   classifyScheduleArg,
   listJobs,
@@ -478,6 +484,7 @@ export function printBanner(state: ChatState, interactive: boolean): void {
   const allToolNames = [
     ...state.openaiTools.map((t) => t.function.name),
     ...FILE_TOOL_NAMES,
+    ...SANDBOX_TOOL_NAMES,
     ...SCHEDULE_TOOL_NAMES,
     ...ralphTools().map((t) => t.function.name),
     ...state.skills.map((s) => s.name),
@@ -528,12 +535,14 @@ export async function runTurn(
     SYSTEM_PROMPT +
     skillSystemBlock(skills) +
     fileSystemBlock() +
+    sandboxSystemBlock() +
     scheduleSystemBlock() +
     ralphSystemBlock() +
     subagentSystemBlock();
   const tools = restrictToolsForRole([
     ...openaiTools,
     ...fileTools(),
+    sandboxTool(),
     ...scheduleTools(),
     ...ralphTools(),
     ...(skills.length > 0 ? [skillTool(skills), runScriptTool(skills)] : []),
@@ -548,6 +557,9 @@ export async function runTurn(
     }
     if (FILE_TOOL_NAMES.includes(name)) {
       return callFileTool(baseDir, name, guardFileCall(baseDir, name, args));
+    }
+    if (SANDBOX_TOOL_NAMES.includes(name)) {
+      return callSandboxTool(baseDir, name, args);
     }
     if (SCHEDULE_TOOL_NAMES.includes(name)) {
       return callScheduleTool(name, args);
