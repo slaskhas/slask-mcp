@@ -4,7 +4,7 @@
 // helper shape as agent-stub-test.ts) plus a hand-faked callTool resolver.
 import assert from "node:assert/strict";
 
-import { runAgentTurn, SYSTEM_PROMPT, MAX_TOOL_ITERATIONS } from "../agent.js";
+import { AgentTurnError, runAgentTurn, SYSTEM_PROMPT, MAX_TOOL_ITERATIONS } from "../agent.js";
 import type { AgentTurnConfig, CallToolResult } from "../types.js";
 
 // Scripted fake OpenAI: `create` returns whatever `script(n)` says for round n.
@@ -94,6 +94,28 @@ const asyncThrown = async (f: () => Promise<unknown>): Promise<string> => {
   assert(message.includes(capMsg), `message: ${message}`);
   assert(calls.length === MAX_TOOL_ITERATIONS, `expected ${MAX_TOOL_ITERATIONS} calls, got ${calls.length}`);
   console.log(`PASS test1 — safety cap stops after ${MAX_TOOL_ITERATIONS} tool calls`);
+
+  // The stop is an AgentTurnError carrying the completed work (request + every
+  // tool round), so the REPL can keep it.
+  const { fn: fn2 } = makeCaller();
+  const fake2 = makeFakeModel((n: number) =>
+    choice({ tool_calls: [toolCall(`d${n}`, "echo", `{"x":${n}}`)] }, "tool_calls")
+  );
+  let thrown: unknown = null;
+  try {
+    await runAgentTurn(cfg(fake2, fn2), [{ role: "user", content: "go" }]);
+  } catch (e) {
+    thrown = e;
+  }
+  assert(thrown instanceof AgentTurnError, `expected AgentTurnError, got ${String(thrown)}`);
+  const transcript = (thrown as AgentTurnError).transcript;
+  assert(transcript[0].role === "user" && transcript[0].content === "go", "request kept first");
+  assert(
+    transcript.filter((m) => m.role === "tool").length === MAX_TOOL_ITERATIONS,
+    `tool results in transcript: ${transcript.length}`,
+  );
+  assert(!transcript.some((m) => m.role === "system"), "system prompt must be excluded");
+  console.log("PASS test1b — cap stop carries the completed transcript (AgentTurnError)");
 }
 
 // ---------------------------------------------------------------------------

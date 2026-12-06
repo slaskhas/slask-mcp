@@ -244,6 +244,26 @@ export function stripReasoning(text: string): string {
 }
 
 /**
+ * A turn that stopped before producing an answer (safety cap, API error,
+ * token cut-off). `transcript` is the conversation as far as it got — the
+ * request messages plus every assistant/tool message produced this turn — so
+ * the REPL can keep completed tool work instead of discarding it. The system
+ * prompt is excluded.
+ */
+export class AgentTurnError extends Error {
+  readonly transcript: ConversationMessage[];
+  constructor(
+    message: string,
+    transcript: ConversationMessage[],
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "AgentTurnError";
+    this.transcript = transcript;
+  }
+}
+
+/**
  * Run one user turn.
  *
  * @param cfg
@@ -257,6 +277,8 @@ export function stripReasoning(text: string): string {
  *        current non-system transcript (`messages.slice(1)`) so a caller
  *        (the REPL's checkpoint) can persist mid-turn state.
  * @returns the model's final answer.
+ * @throws AgentTurnError when the turn stops without an answer; its
+ *         `transcript` holds the work completed before the stop.
  */
 export async function runAgentTurn(
   cfg: AgentTurnConfig,
@@ -300,99 +322,107 @@ export async function runAgentTurn(
   // message the REPL answers) gets its own fresh `maxIterations`. No counter is
   // shared across turns, so a budget exhausted on one turn cannot shrink the next
   // — each new message starts with the full budget again.
-  for (let i = 0; i < maxIterations; i++) {
-    messages = pruneMessages(messages, contextChars);
-    const res = await openai.chat.completions.create({
-      model,
-      messages,
-      tools,
-      max_tokens: maxTokens,
-    });
-    const choice = res.choices?.[0];
-    const message = choice?.message;
-    if (!message) {
-      // The model returned no message body; nothing to act on this iteration.
-      continue;
-    }
-    const finishReason = choice?.finish_reason;
-    const toolCalls = message.tool_calls;
-    if (Array.isArray(toolCalls) && toolCalls.length > 0) {
-      // Narrow to function tool calls — the only kind we can execute. The SDK
-      // tool-call type also covers custom tool calls, which have no `function`
-      // and are dropped rather than run.
-      const funcCalls: FunctionToolCall[] = toolCalls.filter(
-        (tc): tc is FunctionToolCall => tc.type === "function",
-      );
-      // Emit the assistant turn that requested the tools, then run each one
-      // and append its result; loop back for the model's next decision.
-      messages.push({
-        role: "assistant",
-        content: message.content ? stripReasoning(message.content) || null : null,
-        tool_calls: funcCalls,
+  try {
+    for (let i = 0; i < maxIterations; i++) {
+      messages = pruneMessages(messages, contextChars);
+      const res = await openai.chat.completions.create({
+        model,
+        messages,
+        tools,
+        max_tokens: maxTokens,
       });
-      for (const tc of funcCalls) {
-        const toolName = tc.function.name;
-        let args: Record<string, unknown> = {};
-        try {
-          args = JSON.parse(tc.function.arguments ?? "{}");
-        } catch {
-          args = {};
-        }
-        let resultText: string;
-        try {
-          const result = await callTool(toolName, args);
-          resultText = mcpResultToText(result);
-          if (!result.isError) calledOk.add(toolName);
-        } catch (e) {
-          // A bad/unknown tool, a transport error, or a 4xx/5xx from the
-          // server: feed the failure back to the model instead of crashing the
-          // session.
-          const msg = e instanceof Error ? e.message : String(e);
-          resultText = `ERROR calling ${toolName}: ${msg}`;
-        }
-        resultText = capText(resultText, maxResultChars);
-        onToolCall?.({ name: toolName, args, resultText });
-        messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
+      const choice = res.choices?.[0];
+      const message = choice?.message;
+      if (!message) {
+        // The model returned no message body; nothing to act on this iteration.
+        continue;
       }
-      // Persist the full in-flight transcript after every tool round. slice(1)
-      // drops the system prompt prepended above, matching what the REPL's
-      // `history` holds.
-      if (onProgress) await onProgress(messages.slice(1));
-      continue;
+      const finishReason = choice?.finish_reason;
+      const toolCalls = message.tool_calls;
+      if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+        // Narrow to function tool calls — the only kind we can execute. The SDK
+        // tool-call type also covers custom tool calls, which have no `function`
+        // and are dropped rather than run.
+        const funcCalls: FunctionToolCall[] = toolCalls.filter(
+          (tc): tc is FunctionToolCall => tc.type === "function",
+        );
+        // Emit the assistant turn that requested the tools, then run each one
+        // and append its result; loop back for the model's next decision.
+        messages.push({
+          role: "assistant",
+          content: message.content ? stripReasoning(message.content) || null : null,
+          tool_calls: funcCalls,
+        });
+        for (const tc of funcCalls) {
+          const toolName = tc.function.name;
+          let args: Record<string, unknown> = {};
+          try {
+            args = JSON.parse(tc.function.arguments ?? "{}");
+          } catch {
+            args = {};
+          }
+          let resultText: string;
+          try {
+            const result = await callTool(toolName, args);
+            resultText = mcpResultToText(result);
+            if (!result.isError) calledOk.add(toolName);
+          } catch (e) {
+            // A bad/unknown tool, a transport error, or a 4xx/5xx from the
+            // server: feed the failure back to the model instead of crashing the
+            // session.
+            const msg = e instanceof Error ? e.message : String(e);
+            resultText = `ERROR calling ${toolName}: ${msg}`;
+          }
+          resultText = capText(resultText, maxResultChars);
+          onToolCall?.({ name: toolName, args, resultText });
+          messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
+        }
+        // Persist the full in-flight transcript after every tool round. slice(1)
+        // drops the system prompt prepended above, matching what the REPL's
+        // `history` holds.
+        if (onProgress) await onProgress(messages.slice(1));
+        continue;
+      }
+
+      if (finishReason === "length" && unmet() && nudges < 2) {
+        // Rambled until the completion limit instead of acting: don't keep the long
+        // text in context, just insist on the tool call.
+        nudges++;
+        messages.push({ role: "assistant", content: "[reply cut off]" });
+        messages.push({
+          role: "user",
+          content: `Your last reply was cut off because it was too long. Do not explain or analyse: call ${required.join(" or ")} now, with short field values.`,
+        });
+        continue;
+      }
+      if (finishReason === "length") {
+        throw new Error(
+          "the response was cut off by the token limit — try a shorter prompt " +
+            `(max_tokens=${maxTokens}; this also happens when the model's context window is full)`,
+        );
+      }
+      if (unmet() && nudges < 2) {
+        nudges++;
+        messages.push({ role: "assistant", content: stripReasoning(message.content ?? "") });
+        messages.push({
+          role: "user",
+          content: `You have not called ${required.join(" or ")} yet. Do not write more text: call it now.`,
+        });
+        continue;
+      }
+      return stripReasoning(message.content ?? "");
     }
 
-    if (finishReason === "length" && unmet() && nudges < 2) {
-      // Rambled until the completion limit instead of acting: don't keep the long
-      // text in context, just insist on the tool call.
-      nudges++;
-      messages.push({ role: "assistant", content: "[reply cut off]" });
-      messages.push({
-        role: "user",
-        content: `Your last reply was cut off because it was too long. Do not explain or analyse: call ${required.join(" or ")} now, with short field values.`,
-      });
-      continue;
-    }
-    if (finishReason === "length") {
-      throw new Error(
-        "the response was cut off by the token limit — try a shorter prompt " +
-          `(max_tokens=${maxTokens}; this also happens when the model's context window is full)`,
-      );
-    }
-    if (unmet() && nudges < 2) {
-      nudges++;
-      messages.push({ role: "assistant", content: stripReasoning(message.content ?? "") });
-      messages.push({
-        role: "user",
-        content: `You have not called ${required.join(" or ")} yet. Do not write more text: call it now.`,
-      });
-      continue;
-    }
-    return stripReasoning(message.content ?? "");
+    throw new Error(
+      `stopped after ${maxIterations} tool calls in one turn (safety cap); the per-turn ` +
+      `tool budget resets with each new message. If a task legitimately needs more ` +
+      `rounds, raise the cap with SLASK_MAX_TOOL_ITERATIONS.`
+    );
+  } catch (err) {
+    // Any failure mid-turn (cap, API error, cut-off) carries the work done so
+    // far, so the REPL can keep it and a follow-up "continue" has context.
+    if (err instanceof AgentTurnError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    throw new AgentTurnError(message, messages.slice(1), { cause: err });
   }
-
-  throw new Error(
-    `stopped after ${maxIterations} tool calls in one turn (safety cap); the per-turn ` +
-    `tool budget resets with each new message. If a task legitimately needs more ` +
-    `rounds, raise the cap with SLASK_MAX_TOOL_ITERATIONS.`
-  );
 }

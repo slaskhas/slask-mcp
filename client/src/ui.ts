@@ -20,6 +20,7 @@ import {
   DEFAULT_API_BASE,
   DEFAULT_MODEL,
   SYSTEM_PROMPT,
+  AgentTurnError,
   createOpenAiClient,
   envInt,
   MAX_TOOL_ITERATIONS,
@@ -621,6 +622,7 @@ export async function runTurn(
   // Turn-start snapshot: includes the new prompt so a death before any tool
   // call still leaves something recoverable.
   await opts.checkpoint?.start?.([...history]);
+  const historyLen = history.length;
   try {
     const answer = await runAgentTurn(
       {
@@ -644,11 +646,27 @@ export async function runTurn(
     return answer;
   } catch (err) {
     spinner.stop();
+    const reason = err instanceof Error ? err.message : String(err);
+    const partial = err instanceof AgentTurnError ? err.transcript : null;
+    if (partial && partial.length > historyLen) {
+      // Keep the work this turn completed (prompt, tool calls, tool results)
+      // and mark it interrupted, so a follow-up "continue" resumes it instead
+      // of answering whatever came before.
+      history.push(...partial.slice(historyLen));
+      history.push({
+        role: "assistant",
+        content:
+          `[turn interrupted: ${reason}] The tool calls and results above were ` +
+          "completed and are kept. The task is not finished; continue it when asked.",
+      });
+      await opts.checkpoint?.progress?.([...history]);
+    } else if (history[history.length - 1] === userMsg) {
+      // Nothing was done: drop the unprocessed request so it doesn't pollute history.
+      history.pop();
+    }
     // Halt mid-turn: keep the checkpoint so a restart resumes in-flight work.
     await opts.checkpoint?.finish?.(false);
-    // Drop the unprocessed request so a failed turn doesn't pollute history.
-    if (history[history.length - 1] === userMsg) history.pop();
-    const msg = color("red", `${err instanceof Error ? err.message : String(err)}\n`);
+    const msg = color("red", `${reason}\n`);
     if (opts.answerOnly) console.error(msg);
     else console.log(msg);
     return null;

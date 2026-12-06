@@ -850,9 +850,9 @@ try {
   //     finish(false) must *keep* the checkpoint (a halt is a "pause", not a
   //     done turn). A restarted REPL in the same dir then restores the full
   //     history (earlier turns + in-flight work): earlier + prompt + assistant
-  //     tool call + tool result. The user
-  //     message is popped from history, exactly as in the uncheckpointed
-  //     failure path (test 2).
+  //     tool call + tool result + an "interrupted" note. The completed tool
+  //     work stays in history (so "continue" has context); only a turn with no
+  //     tool work is popped (test 2).
   {
     const ckDir = join(workDir, "cp-fail");
     await mkdir(ckDir, { recursive: true });
@@ -901,18 +901,26 @@ try {
     assert(answer === null, `failed turn must return null, got ${JSON.stringify(answer)}`);
     assert.deepStrictEqual(
       ckInvocations,
-      ["start(2)", "progress(4)", "finish(false)"],
+      ["start(2)", "progress(4)", "progress(5)", "finish(false)"],
       `checkpoint phases: ${JSON.stringify(ckInvocations)}`,
     );
-    assert(history.length === 1, "failed turn's user message must be popped");
+    // Completed tool work is kept in history: earlier + prompt + assistant
+    // tool call + tool result + interruption note.
+    assert(history.length === 5, `history length: ${history.length}`);
     assert(history[0].content === "earlier turn", `history[0]: ${JSON.stringify(history[0])}`);
+    assert(history[1].content === "say hi then crash", `history[1]: ${JSON.stringify(history[1])}`);
+    assert(history[3].role === "tool", `history[3]: ${JSON.stringify(history[3])}`);
+    assert(
+      history[4].role === "assistant" && String(history[4].content).includes("turn interrupted"),
+      `interruption note: ${JSON.stringify(history[4])}`,
+    );
     const ck = await loadCheckpoint(ckDir);
     assert(ck !== null, "checkpoint must survive a failed turn (finish(false) does not clear it)");
     assert(ck.model === "test-model", `model: ${ck?.model}`);
     // The checkpoint holds the FULL history (earlier turn + this turn's
     // in-flight work) — a restored REPL needs the whole conversation back.
     assert(
-      ck.transcript.length === 4,
+      ck.transcript.length === 5,
       `transcript length: ${ck?.transcript.length}`,
     );
     assert(
@@ -937,7 +945,7 @@ try {
       `tool output: ${String(ck.transcript[3].content)}`,
     );
     console.log(
-      "PASS test11 — failed turn keeps checkpoint (prompt + tool result); user message popped",
+      "PASS test11 — failed turn keeps checkpoint and completed tool work; interruption noted",
     );
   }
 
@@ -984,6 +992,61 @@ try {
     console.log(
       "PASS test12 — restoreCheckpoint restores seeded file + line; absent dir -> no-op",
     );
+  }
+
+  // ---- Test 13: a turn stopped by the safety cap, then "continue" -----------
+  //     The failed turn's completed tool work must stay in history, so the
+  //     follow-up request the model receives includes the tool result and the
+  //     interruption note — not just the previous completed exchange.
+  {
+    const { registry } = makeRegistry([mkTool("echo")]);
+    const seen: any[][] = [];
+    let round = 0;
+    const fake = {
+      chat: {
+        completions: {
+          async create(req: any) {
+            round++;
+            seen.push(req.messages);
+            if (round === 1)
+              return choice(
+                { tool_calls: [toolCall("c1", "echo", JSON.stringify({ message: "hi" }))] },
+                "tool_calls",
+              );
+            return choice({ content: "Continuing the task." }, "stop");
+          },
+        },
+      },
+    };
+    const state = makeState([mkTool("echo")], registry, fake);
+    state.maxToolIterations = 1; // the first round uses the whole budget -> cap stop
+    const history: ConversationMessage[] = [];
+    const first = await runTurn(state, "make the files", history, new Spinner());
+    assert(first === null, `capped turn must return null, got ${JSON.stringify(first)}`);
+    assert(history.length === 4, `history after cap stop: ${history.length}`);
+    assert(history[2].role === "tool", `history[2]: ${JSON.stringify(history[2])}`);
+
+    state.maxToolIterations = 5;
+    const second = await runTurn(state, "continue", history, new Spinner());
+    assert(second === "Continuing the task.", `answer: ${JSON.stringify(second)}`);
+    const req = seen[1];
+    assert(
+      req.some((m: any) => m.role === "tool" && String(m.content).includes("fake:echo")),
+      "follow-up request must include the failed turn's tool result",
+    );
+    assert(
+      req.some((m: any) => m.role === "user" && m.content === "make the files"),
+      "follow-up request must include the interrupted prompt",
+    );
+    assert(
+      req.some((m: any) => m.role === "assistant" && String(m.content).includes("turn interrupted")),
+      "follow-up request must include the interruption note",
+    );
+    assert(
+      req[req.length - 1].role === "user" && req[req.length - 1].content === "continue",
+      "last message must be the new prompt",
+    );
+    console.log("PASS test13 — after a safety-cap stop, 'continue' sees the completed tool work");
   }
 
   console.log("\nALL UI STUB TESTS PASSED");
