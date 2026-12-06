@@ -29,6 +29,12 @@ import {
 } from "./agent.js";
 import { listModelSelections, resolveModel } from "./models.js";
 import { saveState } from "./state.js";
+import {
+  checkpointSystemBlock,
+  clearCheckpoint,
+  restoreCheckpoint,
+  saveCheckpoint,
+} from "./checkpoint.js";
 import type {
   CallToolResult,
   ConversationMessage,
@@ -513,6 +519,20 @@ export function printBanner(state: ChatState, interactive: boolean): void {
   }
 }
 
+// The checkpoint hooks the REPL passes into each turn. All methods are optional
+// and best-effort; the REPL's checkpoint writes the full in-memory transcript
+// (user/assistant/tool messages, system prompt excluded) to
+// `.slask-state/checkpoint.json` so a process-level death mid-turn still recovers.
+// The client — not the model — owns this file.
+interface TurnCheckpoint {
+  /** Snapshot at turn start (includes the new user prompt). */
+  start?(transcript: ConversationMessage[]): Promise<void>;
+  /** Snapshot after each in-flight tool round. */
+  progress?(transcript: ConversationMessage[]): Promise<void>;
+  /** ok=true → clear (turn completed successfully); ok=false → keep (halted). */
+  finish?(ok: boolean): Promise<void>;
+}
+
 // Run a single user turn: push the prompt, drive the agent loop (with tool
 // trace), and return the final answer. Returns null on failure (the error is
 // already printed) so the caller can re-prompt or exit.
@@ -521,7 +541,7 @@ export async function runTurn(
   prompt: string,
   history: ConversationMessage[],
   spinner: Spinner,
-  opts: { answerOnly?: boolean } = {},
+  opts: { answerOnly?: boolean; checkpoint?: TurnCheckpoint } = {},
 ): Promise<string | null> {
   const { openai, openaiTools, skills, model, baseDir } = state;
   const systemPrompt =
@@ -530,7 +550,8 @@ export async function runTurn(
     fileSystemBlock() +
     scheduleSystemBlock() +
     ralphSystemBlock() +
-    subagentSystemBlock();
+    subagentSystemBlock() +
+    checkpointSystemBlock();
   const tools = restrictToolsForRole([
     ...openaiTools,
     ...fileTools(),
@@ -597,6 +618,9 @@ export async function runTurn(
   const userMsg: ConversationMessage = { role: "user", content: prompt };
   spinner.start("thinking…");
   history.push(userMsg);
+  // Turn-start snapshot: includes the new prompt so a death before any tool
+  // call still leaves something recoverable.
+  await opts.checkpoint?.start?.([...history]);
   try {
     const answer = await runAgentTurn(
       {
@@ -610,13 +634,18 @@ export async function runTurn(
         maxIterations: state.maxToolIterations,
       },
       history,
-      opts.answerOnly || state.showTools === false ? undefined : onToolCall
+      opts.answerOnly || state.showTools === false ? undefined : onToolCall,
+      (transcript) => opts.checkpoint?.progress?.(transcript)
     );
     spinner.stopDown();
     history.push({ role: "assistant", content: answer });
+    // Turn completed: clear the checkpoint — nothing left to recover.
+    await opts.checkpoint?.finish?.(true);
     return answer;
   } catch (err) {
     spinner.stop();
+    // Halt mid-turn: keep the checkpoint so a restart resumes in-flight work.
+    await opts.checkpoint?.finish?.(false);
     // Drop the unprocessed request so a failed turn doesn't pollute history.
     if (history[history.length - 1] === userMsg) history.pop();
     const msg = color("red", `${err instanceof Error ? err.message : String(err)}\n`);
@@ -757,6 +786,33 @@ export async function startChat({
   const spinner = new Spinner();
   const history: ConversationMessage[] = [];
   let exited = false;
+  const cwd = state.baseDir;
+
+  // If the process died mid-turn earlier, restore the in-flight transcript.
+  // The client owns the checkpoint file; the model just gets a note to resume.
+  const restore = await restoreCheckpoint(cwd, history);
+  if (restore.restored) {
+    console.log(color("green", `  ✓ ${restore.line}`));
+    history.push({
+      role: "user",
+      content:
+        "You are resuming after an interruption. Your full conversation history " +
+        "above has been restored, including any tool results so far. If " +
+        ".slask-state/notes.md exists, read it first. Continue where you left off.",
+    });
+  }
+
+  // Per-turn checkpoint hooks: write the in-memory transcript to disk on turn
+  // start and after each tool round, clear on success, keep on halt. The
+  // closure reads state.model at call time, so /model switches are reflected
+  // automatically.
+  const ck: TurnCheckpoint = {
+    start: (t) => saveCheckpoint(cwd, t, { model: state.model }),
+    progress: (t) => saveCheckpoint(cwd, t, { model: state.model }),
+    finish: async (ok) => {
+      if (ok) await clearCheckpoint(cwd);
+    },
+  };
 
   printBanner(state, true);
 
@@ -816,6 +872,8 @@ export async function startChat({
       if (cmd === "/reset" || cmd === "/clear" || cmd === "/c") {
         process.stdout.write("\n");
         history.length = 0;
+        // /reset discards the pending recovery snapshot too.
+        await clearCheckpoint(cwd);
         console.log(color("dim", "  history cleared.\n"));
         return loop();
       }
@@ -842,6 +900,9 @@ export async function startChat({
             `  compacted ${removed} message(s) -> summary (${summary.length} chars).\n`
           )
         );
+        // Re-save the (now-reduced) checkpoint so post-compact recovery is
+        // consistent with the new history.
+        await saveCheckpoint(cwd, history, { model: state.model });
         return loop();
       }
       // /schedule — manage the scheduled-job file (add/list/rm). For a recurring
@@ -972,6 +1033,9 @@ export async function startChat({
           return loop();
         }
         await saveState({ model: state.selection });
+        // Refresh the pending checkpoint's model meta so a restarted run
+        // resumes with the new model.
+        await saveCheckpoint(cwd, history, { model: state.model });
         console.log(color("green", "  model switched.\n"));
         printBanner(state, true);
         return loop();
@@ -1045,7 +1109,9 @@ export async function startChat({
 
       // A chat turn: the model picks tools (MCP or local skills) and the agent
       // loop drives the round to completion.
-      const answer = await runTurn(state, turnInput, history, spinner);
+      const answer = await runTurn(state, turnInput, history, spinner, {
+        checkpoint: ck,
+      });
       if (answer === null) return loop(); // error already printed; re-prompt
 
       console.log(color("blue", `  ${answer ? answer : "(no response)"}`));

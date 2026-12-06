@@ -253,12 +253,16 @@ export function stripReasoning(text: string): string {
  * @param requestMessages prior conversation (no system)
  * @param onToolCall optional callback the UI prints a tool trace for each MCP
  *        tool the model calls.
+ * @param onProgress optional callback invoked after each tool round with the
+ *        current non-system transcript (`messages.slice(1)`) so a caller
+ *        (the REPL's checkpoint) can persist mid-turn state.
  * @returns the model's final answer.
  */
 export async function runAgentTurn(
   cfg: AgentTurnConfig,
   requestMessages: ConversationMessage[],
   onToolCall?: (record: ToolCallRecord) => void,
+  onProgress?: (transcript: ConversationMessage[]) => void | Promise<void>,
 ): Promise<string> {
   const { openai, model, systemPrompt, tools, callTool, maxTokens: modelCap } = cfg;
   // Per-turn tool-cap precedence: the caller's runtime value (set by the REPL's
@@ -350,6 +354,10 @@ export async function runAgentTurn(
         onToolCall?.({ name: toolName, args, resultText });
         messages.push({ role: "tool", tool_call_id: tc.id, content: resultText });
       }
+      // Persist the full in-flight transcript after every tool round. slice(1)
+      // drops the system prompt prepended above, matching what the REPL's
+      // `history` holds.
+      if (onProgress) await onProgress(messages.slice(1));
       continue;
     }
 

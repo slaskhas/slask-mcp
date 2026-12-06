@@ -9,12 +9,17 @@
 // deterministically.
 //
 // Covers:
-//   * runTurn   — success (tool call → answer, history grows) and failure
-//     (null, unprocessed user message popped from history).
+//   * runTurn   — success (tool call → answer, history grows), failure
+//     (null, unprocessed user message popped from history), and with a
+//     `checkpoint` (success → start/progress fired + file cleared on
+//     finish(true); failure → finish(false) keeps the in-flight transcript
+//     with the prompt + tool result).
 //   * runOneShot — exit code 0 + answer printed on success; 1 + error on failure.
 //   * printBanner — the "Type a request" hint only in interactive mode.
 //   * file tools — a scripted model drives write_file → read_file → edit_file
 //     and the resulting on-disk content is asserted (test 6).
+//   * restoreCheckpoint — a seeded file restores into history + resumed line;
+//     an absent dir is a no-op.
 
 import assert from "node:assert/strict";
 import { mkdir, readFile, rm } from "node:fs/promises";
@@ -36,6 +41,12 @@ import { mcpToolsToOpenai } from "../agent.js";
 import { openAiTools } from "../servers.js";
 import { saveModelsFile, type ModelFile } from "../models.js";
 import type { OpenAI } from "openai";
+import {
+  clearCheckpoint,
+  loadCheckpoint,
+  restoreCheckpoint,
+  saveCheckpoint,
+} from "../checkpoint.js";
 import type {
   CallToolResult,
   Client,
@@ -735,6 +746,244 @@ try {
     assert(state.openai === afterFail.openai);
 
     console.log("PASS test9 — switchModel: bare id + provider/id + unknown leaves state intact");
+  }
+
+  // ---- Test 10: runTurn with checkpoint — success --------------------------
+  //     The REPL wires `start` (after the prompt is pushed), `progress` (after
+  //     every tool round) and `finish(true)` on completion, so a successful
+  //     turn must end with no checkpoint file. We record the call phases and
+  //     assert the file on disk at `progress` time carried the full in-flight
+  //     transcript (prompt + assistant tool call + tool result, system prompt
+  //     excluded).
+  {
+    const ckDir = join(workDir, "cp-success");
+    await mkdir(ckDir, { recursive: true });
+    const ckFile = join(ckDir, ".slask-state", "checkpoint.json");
+    const { registry } = makeRegistry([mkTool("echo")]);
+    const state = makeState(
+      [mkTool("echo")],
+      registry,
+      makeFakeModel((n) => {
+        if (n === 1)
+          return choice(
+            {
+              tool_calls: [toolCall("c1", "echo", JSON.stringify({ message: "hi" }))],
+            },
+            "tool_calls",
+          );
+        if (n === 2) return choice({ content: "Hello, hi." }, "stop");
+        throw new Error(`unexpected round ${n}`);
+      }),
+    );
+    state.baseDir = ckDir; // checkpoint file lands in a scratch dir, not workDir
+    const ckInvocations: string[] = [];
+    let diskAtProgress: {
+      cwd: string;
+      model?: string;
+      transcript: ConversationMessage[];
+    } | null = null;
+    const answer = await runTurn(
+      state,
+      "say hi",
+      [],
+      new Spinner(),
+      {
+        checkpoint: {
+          start: async (t) => {
+            ckInvocations.push("start(" + t.length + ")");
+            return saveCheckpoint(ckDir, t, { model: state.model });
+          },
+          progress: async (t) => {
+            ckInvocations.push("progress(" + t.length + ")");
+            await saveCheckpoint(ckDir, t, { model: state.model });
+            diskAtProgress = JSON.parse(await readFile(ckFile, "utf8"));
+          },
+          finish: async (ok) => {
+            ckInvocations.push("finish(" + String(ok) + ")");
+            if (ok) await clearCheckpoint(ckDir);
+          },
+        },
+      },
+    );
+    assert(answer === "Hello, hi.", `answer: ${JSON.stringify(answer)}`);
+    // TS 7: a `let` written inside an awaited closure is narrowed to `never`
+    // at the read site; re-type at the read site instead.
+    const dp = diskAtProgress as
+      | { cwd: string; model?: string; transcript: ConversationMessage[] }
+      | null;
+    assert.deepStrictEqual(
+      ckInvocations,
+      ["start(1)", "progress(3)", "finish(true)"],
+      `checkpoint phases: ${JSON.stringify(ckInvocations)}`,
+    );
+    assert(
+      dp !== null &&
+      dp.cwd === ckDir &&
+      dp.model === "test-model",
+      `file at progress: ${JSON.stringify(dp?.cwd)}`,
+    );
+    // A crash here (after the tool round, before the answer) would restore
+    // exactly this in-flight transcript.
+    assert.deepEqual(dp!.transcript, [
+      { role: "user", content: "say hi" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "c1",
+            type: "function",
+            function: { name: "echo", arguments: '{"message":"hi"}' },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "c1", content: "fake:echo" },
+    ], `transcript at progress: ${JSON.stringify(dp?.transcript)}`);
+    // finish(true) cleared it — nothing recoverable remains after a success.
+    assert(await loadCheckpoint(ckDir) === null, "checkpoint must be gone after a successful turn");
+    console.log(
+      "PASS test10 — checkpointed runTurn success: start+progress fired; checkpoint absent after finish(true)",
+    );
+  }
+
+  // ---- Test 11: runTurn with checkpoint — failure ---------------------------
+  //     finish(false) must *keep* the checkpoint (a halt is a "pause", not a
+  //     done turn). A restarted REPL in the same dir then restores the full
+  //     history (earlier turns + in-flight work): earlier + prompt + assistant
+  //     tool call + tool result. The user
+  //     message is popped from history, exactly as in the uncheckpointed
+  //     failure path (test 2).
+  {
+    const ckDir = join(workDir, "cp-fail");
+    await mkdir(ckDir, { recursive: true });
+    const { registry } = makeRegistry([mkTool("echo")]);
+    const state = makeState(
+      [mkTool("echo")],
+      registry,
+      makeFakeModel((n) => {
+        if (n === 1)
+          return choice(
+            {
+              tool_calls: [toolCall("c1", "echo", JSON.stringify({ message: "hi" }))],
+            },
+            "tool_calls",
+          );
+        throw new Error(`simulated crash after the tool call (round ${n})`);
+      }),
+    );
+    state.baseDir = ckDir;
+    const ckInvocations: string[] = [];
+    const earlier: ConversationMessage = { role: "user", content: "earlier turn" };
+    const history: ConversationMessage[] = [earlier];
+    const answer = await runTurn(
+      state,
+      "say hi then crash",
+      history,
+      new Spinner(),
+      {
+        checkpoint: {
+          start: (t) => {
+            ckInvocations.push("start(" + t.length + ")");
+            return saveCheckpoint(ckDir, t, { model: state.model });
+          },
+          progress: (t) => {
+            ckInvocations.push("progress(" + t.length + ")");
+            return saveCheckpoint(ckDir, t, { model: state.model });
+          },
+          // finish(false) keeps the file (that's the point); the REPL no-ops
+          // on ok=false instead of clearing.
+          finish: async (ok) => {
+            ckInvocations.push("finish(" + String(ok) + ")");
+          },
+        },
+      },
+    );
+    assert(answer === null, `failed turn must return null, got ${JSON.stringify(answer)}`);
+    assert.deepStrictEqual(
+      ckInvocations,
+      ["start(2)", "progress(4)", "finish(false)"],
+      `checkpoint phases: ${JSON.stringify(ckInvocations)}`,
+    );
+    assert(history.length === 1, "failed turn's user message must be popped");
+    assert(history[0].content === "earlier turn", `history[0]: ${JSON.stringify(history[0])}`);
+    const ck = await loadCheckpoint(ckDir);
+    assert(ck !== null, "checkpoint must survive a failed turn (finish(false) does not clear it)");
+    assert(ck.model === "test-model", `model: ${ck?.model}`);
+    // The checkpoint holds the FULL history (earlier turn + this turn's
+    // in-flight work) — a restored REPL needs the whole conversation back.
+    assert(
+      ck.transcript.length === 4,
+      `transcript length: ${ck?.transcript.length}`,
+    );
+    assert(
+      ck.transcript[0].role === "user" && ck.transcript[0].content === "earlier turn",
+      `earlier turn not in checkpoint: ${JSON.stringify(ck.transcript[0])}`,
+    );
+    assert(
+      ck.transcript[1].role === "user" &&
+        ck.transcript[1].content === "say hi then crash",
+      `prompt not in checkpoint: ${JSON.stringify(ck.transcript[1])}`,
+    );
+    assert(
+      ck.transcript[2].role === "assistant",
+      `transcript[2]: ${JSON.stringify(ck.transcript[2])}`,
+    );
+    assert(
+      ck.transcript[3].role === "tool" && ck.transcript[3].tool_call_id === "c1",
+      `tool result missing: ${JSON.stringify(ck.transcript[3])}`,
+    );
+    assert(
+      String(ck.transcript[3].content).includes("fake:echo"),
+      `tool output: ${String(ck.transcript[3].content)}`,
+    );
+    console.log(
+      "PASS test11 — failed turn keeps checkpoint (prompt + tool result); user message popped",
+    );
+  }
+
+  // ---- Test 12: restoreCheckpoint — the startup path -----------------------
+  //     A seeded file (as left by an interrupted turn) must be pushed into
+  //     `history` with a human "resumed" line; an absent/empty dir is a
+  //     no-op that leaves history untouched.
+  {
+    const ckDir = join(workDir, "cp-restore");
+    await mkdir(ckDir, { recursive: true });
+    const seeded: ConversationMessage[] = [
+      { role: "user", content: "earlier request: pull the docs" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "c9",
+            type: "function",
+            function: { name: "echo", arguments: '{"m":"x"}' },
+          },
+        ],
+      },
+      { role: "tool", tool_call_id: "c9", content: "docs fetched" },
+    ];
+    await saveCheckpoint(ckDir, seeded, { model: "ollama/qwen2.5:14b" });
+    const history: ConversationMessage[] = [];
+    const r = await restoreCheckpoint(ckDir, history);
+    assert(r.restored === true, "seeded checkpoint must restore");
+    assert(r.line !== null, "resumed line missing");
+    assert(r.line.includes("3 message(s)"), `line: ${JSON.stringify(r.line)}`);
+    assert(
+      r.line.includes("[model: ollama/qwen2.5:14b]"),
+      `line: ${JSON.stringify(r.line)}`,
+    );
+    assert.deepEqual(history, seeded, `history: ${JSON.stringify(history)}`);
+
+    // Absent dir: no-op, history untouched.
+    const r2 = await restoreCheckpoint(join(ckDir, "none"), [
+      { role: "user", content: "seed" },
+    ]);
+    assert(r2.restored === false, "absent dir must not 'restore'");
+    assert(r2.line === null, `line: ${JSON.stringify(r2.line)}`);
+    console.log(
+      "PASS test12 — restoreCheckpoint restores seeded file + line; absent dir -> no-op",
+    );
   }
 
   console.log("\nALL UI STUB TESTS PASSED");
