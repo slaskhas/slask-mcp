@@ -159,6 +159,19 @@ export interface AgentTurnConfig {
    * single-purpose Ralph roles (splitter, checker).
    */
   requireTool?: string[];
+  /**
+   * Budget (chars) for the whole message list. When the transcript exceeds this,
+   * the oldest tool outputs are stubbed to free space (`pruneMessages`). When set
+   * to a positive number it wins over the `SLASK_CONTEXT_CHARS` env knob; otherwise
+   * that knob (or a model-window default) applies.
+   */
+  contextChars?: number;
+  /**
+   * Cap per tool result in chars; the head is kept, the rest dropped with a note
+   * (`capText`). When set to a positive number it wins over the
+   * `SLASK_MAX_TOOL_RESULT_CHARS` env knob; otherwise a small default applies.
+   */
+  maxResultChars?: number;
 }
 
 export interface ToolCallRecord {

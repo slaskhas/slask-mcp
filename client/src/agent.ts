@@ -307,8 +307,9 @@ export async function runAgentTurn(
     validKnob !== undefined
       ? (modelCap !== undefined ? Math.min(validKnob, modelCap) : validKnob)
       : (modelCap !== undefined ? modelCap : MAX_TOKENS);
-  const maxResultChars = envInt("SLASK_MAX_TOOL_RESULT_CHARS", 0);
-  const contextChars = envInt("SLASK_CONTEXT_CHARS", 0);
+  const maxResultChars =
+    cfg.maxResultChars ?? envInt("SLASK_MAX_TOOL_RESULT_CHARS", 0);
+  const contextChars = cfg.contextChars ?? envInt("SLASK_CONTEXT_CHARS", 0);
   const required = cfg.requireTool ?? [];
   const calledOk = new Set<string>();
   let nudges = 0;

@@ -34,9 +34,11 @@ const SUBAGENT_SYSTEM =
 export function subagentSystemBlock(): string {
   return (
     "\n\nSub-agents: `run_subagent` runs a task in a fresh context window with " +
-    "read-only tools and returns only its final report. Use it to look up facts " +
-    "(search files, read large documents, query tools) without filling your own " +
-    "context. Give it a complete, self-contained task — it cannot see this " +
+    "read-only tools and returns only its final report. Prefer scouting unknown " +
+    "areas this way *before* pulling large amounts of file or tool output into your " +
+    "own context — use it to summarize a big (or many small) file, locate a specific " +
+    "symbol/section, or query a tool, then carry only the concise facts you need " +
+    "forward. Give it a complete, self-contained task — it cannot see this " +
     "conversation. It cannot change files."
   );
 }

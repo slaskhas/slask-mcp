@@ -28,6 +28,7 @@ import {
   runAgentTurn,
   stripReasoning,
 } from "./agent.js";
+import { planningSystemBlock, readPlanFile, resolveContextBudget } from "./context.js";
 import { listModelSelections, resolveModel } from "./models.js";
 import { saveState } from "./state.js";
 import {
@@ -191,6 +192,7 @@ const REPLY_HELP = [
   "  /skills   list local skills (./skills/)",
   "  /reset    clear the conversation history",
   "  /compact  summarize the conversation so far, reclaiming context",
+  "  /plan     view the in-chat plan file (.slask-state/plan.md, created for big/planning tasks)",
   "  /model    switch the active model to a catalog model (/model <provider/id>; bare /model lists them)",
   "  /budget set the per-turn tool cap (/budget <N>; bare shows the current cap)",
   "  /verbose show or hide the tool-call trace (/verbose on|off; bare shows the state)",
@@ -306,7 +308,7 @@ export function parseScheduleCmd(line: string): ScheduleParse | null {
 // ---------------------------------------------------------------------------
 const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
-  "compact", "summarize", "model", "budget", "verbose", "schedule", "ralph",
+  "compact", "summarize", "plan", "model", "budget", "verbose", "schedule", "ralph",
   "quit", "exit",
 ];
 // Kept in sync with parseScheduleCmd (below) and the /schedule help text.
@@ -376,6 +378,12 @@ export interface ChatState {
    */
   maxTokens?: number;
   /**
+   * The model's declared context window in tokens. `runTurn` derives a
+   * conservative per-turn context/result budget from it (`resolveContextBudget`);
+   * re-set on `/model` switch.
+   */
+  contextWindow?: number;
+  /**
    * Per-turn tool round-trip cap for this session, set by `/budget <N>`.
    * When `undefined`, turns fall back to the `SLASK_MAX_TOOL_ITERATIONS` env knob
    * / default.
@@ -398,6 +406,7 @@ async function buildChatState(options: {
   apiKey?: string | null;
   maxTokens?: number;
   selection?: string;
+  contextWindow?: number;
   openai?: InstanceType<typeof OpenAI>;
 }): Promise<ChatState> {
   const { registry, model } = options;
@@ -434,6 +443,7 @@ async function buildChatState(options: {
     selection: options.selection,
     base,
     maxTokens: options.maxTokens,
+    contextWindow: options.contextWindow,
     baseDir: process.cwd(),
   };
 }
@@ -461,6 +471,7 @@ export async function switchModel(
   state.selection = resolved.selection;
   state.base = resolved.baseUrl;
   state.maxTokens = resolved.maxTokens;
+  state.contextWindow = resolved.contextWindow;
 }
 
 // Print the startup banner. `interactive` controls the trailing "type a
@@ -547,6 +558,7 @@ export async function runTurn(
   const { openai, openaiTools, skills, model, baseDir } = state;
   const systemPrompt =
     SYSTEM_PROMPT +
+    planningSystemBlock() +
     skillSystemBlock(skills) +
     fileSystemBlock() +
     scheduleSystemBlock() +
@@ -623,6 +635,12 @@ export async function runTurn(
   // call still leaves something recoverable.
   await opts.checkpoint?.start?.([...history]);
   const historyLen = history.length;
+  // Budget this turn by the model's declared window (pruning + result capping are
+  // ON by default; positive env knobs override). Computed per turn so a `/model`
+  // switch takes effect immediately.
+  const { contextChars, maxResultChars } = resolveContextBudget({
+    contextWindow: state.contextWindow,
+  });
   try {
     const answer = await runAgentTurn(
       {
@@ -634,6 +652,8 @@ export async function runTurn(
         requireTool: requiredToolsForRole(),
         maxTokens: state.maxTokens,
         maxIterations: state.maxToolIterations,
+        contextChars,
+        maxResultChars,
       },
       history,
       opts.answerOnly || state.showTools === false ? undefined : onToolCall,
@@ -767,6 +787,7 @@ export async function startChat({
   base,
   apiKey,
   maxTokens,
+  contextWindow,
   selection,
   openai,
   showTools,
@@ -776,12 +797,13 @@ export async function startChat({
   base?: string | null;
   apiKey?: string | null;
   maxTokens?: number;
+  contextWindow?: number;
   selection?: string;
   openai?: InstanceType<typeof OpenAI>;
   /** Initial `/verbose` setting (restored from saved state by the caller). */
   showTools?: boolean;
 }): Promise<void> {
-  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, selection, openai });
+  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai });
   state.showTools = showTools;
   // Load the catalog's `provider/id` selection list once, before the REPL
   // starts, so the readline completer (which must be synchronous — it runs
@@ -921,6 +943,24 @@ export async function startChat({
         // Re-save the (now-reduced) checkpoint so post-compact recovery is
         // consistent with the new history.
         await saveCheckpoint(cwd, history, { model: state.model });
+        return loop();
+      }
+      // /plan — view the in-chat plan file (created/updated by the planning
+      // contract in `planningSystemBlock()` for big or planning tasks).
+      if (cmd === "/plan" || cmd === "/p") {
+        process.stdout.write("\n");
+        const plan = await readPlanFile(state.baseDir);
+        if (plan === null) {
+          console.log(
+            color(
+              "dim",
+              "  no plan file yet (.slask-state/plan.md); created for big/planning tasks.\n"
+            )
+          );
+        } else {
+          console.log(color("green", "  --- plan ---\n"));
+          console.log(plan);
+        }
         return loop();
       }
       // /schedule — manage the scheduled-job file (add/list/rm). For a recurring
@@ -1167,6 +1207,7 @@ export async function runOneShot({
   base,
   apiKey,
   maxTokens,
+  contextWindow,
   selection,
   prompt,
   openai,
@@ -1178,6 +1219,7 @@ export async function runOneShot({
   base?: string | null;
   apiKey?: string | null;
   maxTokens?: number;
+  contextWindow?: number;
   selection?: string;
   prompt: string;
   openai?: InstanceType<typeof OpenAI>;
@@ -1189,7 +1231,7 @@ export async function runOneShot({
   // or spinner); errors go to stderr. For scripts: `slask-client -p … -a`.
   answerOnly?: boolean;
 }): Promise<number> {
-  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, selection, openai });
+  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai });
   if (!quiet && !answerOnly) {
     printBanner(state, false);
   }

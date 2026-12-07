@@ -22,7 +22,7 @@
 //     an absent dir is a no-op.
 
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,6 +47,7 @@ import {
   restoreCheckpoint,
   saveCheckpoint,
 } from "../checkpoint.js";
+import { PLAN_FILE, readPlanFile } from "../context.js";
 import type {
   CallToolResult,
   Client,
@@ -578,7 +579,7 @@ try {
 
     const allTop = [
       "help", "tools", "skills", "reset", "clear",
-      "compact", "summarize", "model", "budget", "verbose", "schedule", "ralph",
+      "compact", "summarize", "plan", "model", "budget", "verbose", "schedule", "ralph",
       "quit", "exit",
     ];
     const scheduleSubs = ["add", "list", "rm"];
@@ -605,6 +606,7 @@ try {
     assertPairs("/r", [allTop.filter((c) => c.startsWith("r")), "r"], "/r ambiguous");
     assertPairs("/s", [allTop.filter((c) => c.startsWith("s")), "s"], "/s ambiguous");
     assertPairs("/HEL", [["help"], "HEL"], "/HEL uppercase");
+    assertPairs("/p", [["plan"], "p"], "/p unique -> plan");
     assertPairs("/unknown", [allTop, "unknown"], "/unknown no-hit fallback");
 
     // /schedule subcommand completion.
@@ -1047,6 +1049,123 @@ try {
       "last message must be the new prompt",
     );
     console.log("PASS test13 — after a safety-cap stop, 'continue' sees the completed tool work");
+  }
+
+  // ---- Test 14: budget plumbing — a large read must engage pruning ----------------
+  //     A small `contextWindow` (8000 -> contextChars=floor(8000*0.5*3)=12000) with
+  //     three reads of a 50KB file must stub the OLDEST tool output by the 4th model
+  //     call (pruneMessages keeps the last two tool messages). This proves the budget
+  //     computed from state.contextWindow in runTurn reaches runAgentTurn/pruneMessages.
+  //     Env vars are saved/restored so an ambient env can't mask the override.
+  {
+    const ENV = ["SLASK_CONTEXT_CHARS", "SLASK_MAX_TOOL_RESULT_CHARS", "MAX_CONTEXT_TOKENS"] as const;
+    const envBefore: Record<string, string | undefined> = {};
+    for (const n of ENV) envBefore[n] = process.env[n];
+    try {
+      for (const n of ENV) delete process.env[n];
+      await writeFile(join(workDir, "big.txt"), "x".repeat(50000));
+      const { registry } = makeRegistry([mkTool("echo")]);
+      const seen: any[][] = [];
+      let round = 0;
+      const fake = {
+        chat: {
+          completions: {
+            async create(req: any) {
+              round++;
+              seen.push(req.messages);
+              if (round <= 3)
+                return choice(
+                  { tool_calls: [toolCall(`c${round}`, "read_file", JSON.stringify({ path: "big.txt" }))], },
+                  "tool_calls",
+                );
+              return choice({ content: "Done." }, "stop");
+            },
+          },
+        },
+      };
+      const state = makeState([mkTool("echo")], registry, fake);
+      state.contextWindow = 8000;
+      state.maxToolIterations = 8;
+      state.showTools = false;
+      const history: ConversationMessage[] = [];
+      const answer = await runTurn(state, "summarize the file", history, new Spinner());
+      assert(answer === "Done.", `answer: ${JSON.stringify(answer)}`);
+      assert(seen.length === 4, `model calls: ${seen.length}`);
+      const toolMsgs = (seen[3] as any[]).filter((m) => m.role === "tool") as any[];
+      assert(toolMsgs.length === 3, `round-4 tool msg count: ${toolMsgs.length}`);
+      assert(
+        toolMsgs[0].content.includes("older tool output removed to save context"),
+        "oldest tool msg must be the prune stub"
+      );
+      assert(
+        !toolMsgs[1].content.includes("older tool output removed to save context"),
+        "2nd tool msg must be kept"
+      );
+      assert(
+        !toolMsgs[2].content.includes("older tool output removed to save context"),
+        "3rd tool msg must be kept"
+      );
+      assert(toolMsgs[1].content.length > 10000, `2nd tool msg too short: ${toolMsgs[1].content.length}`);
+      assert(toolMsgs[2].content.length > 10000, `3rd tool msg too short: ${toolMsgs[2].content.length}`);
+      console.log("PASS test14 — small contextWindow -> large reads engage pruning (stub at round 4)");
+    } finally {
+      for (const n of ENV) {
+        const v = envBefore[n];
+        if (v === undefined) delete process.env[n];
+        else process.env[n as keyof typeof process.env] = v;
+      }
+    }
+  }
+
+  // ---- Test 15: planning discipline — a planning turn writes the plan file -------
+  //     The base prompt (planningSystemBlock) + write_file must land the plan at
+  //     .slask-state/plan.md; readPlanFile reads it back (which is what /plan shows).
+  {
+    const planPath = join(workDir, ".slask-state", "plan.md");
+    const { registry } = makeRegistry([mkTool("echo")]);
+    const state = makeState(
+      [mkTool("echo")],
+      registry,
+      makeFakeModel((n) => {
+        if (n === 1)
+          return choice(
+            {
+              tool_calls: [
+                toolCall(
+                  "f1",
+                  "write_file",
+                  JSON.stringify({
+                    path: ".slask-state/plan.md",
+                    content:
+                      "## Goal\n\nPlan the client improvements.\n\n## Subtasks\n\n1. Research current behaviour\n2. Draft the plan\n\n## Next steps\n\nResearch first.",
+                  }),
+                ),
+              ],
+            },
+            "tool_calls",
+          );
+        if (n === 2) return choice({ content: "Plan written to .slask-state/plan.md." }, "stop");
+        throw new Error(`unexpected round ${n}`);
+      }),
+    );
+    state.showTools = false;
+    const history: ConversationMessage[] = [];
+    const answer = await runTurn(
+      state,
+      "make a plan how to improve this; save it to a markdown plan file, no code changes",
+      history,
+      new Spinner(),
+    );
+    assert(answer === "Plan written to .slask-state/plan.md.", `answer: ${JSON.stringify(answer)}`);
+    const content = await readFile(planPath, "utf8");
+    assert(content.includes("## Goal"), `plan missing Goal: ${JSON.stringify(content)}`);
+    assert(content.includes("## Subtasks"), `plan missing Subtasks: ${JSON.stringify(content)}`);
+    assert(content.includes("## Next steps"), `plan missing Next steps: ${JSON.stringify(content)}`);
+    assert(await readPlanFile(workDir) === content, "readPlanFile must equal the on-disk content");
+    const absent = await readPlanFile(join(workDir, "does-not-exist"));
+    assert(absent === null, `readPlanFile(absent) -> null, got ${JSON.stringify(absent)}`);
+    assert(PLAN_FILE === ".slask-state/plan.md", `PLAN_FILE: ${PLAN_FILE}`);
+    console.log("PASS test15 — planning turn writes .slask-state/plan.md; readPlanFile reads it back");
   }
 
   console.log("\nALL UI STUB TESTS PASSED");

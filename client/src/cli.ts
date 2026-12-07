@@ -783,6 +783,7 @@ async function main(): Promise<void> {
         base: topModel.baseUrl,
         apiKey: topModel.apiKey,
         maxTokens: topModel.maxTokens,
+        contextWindow: topModel.contextWindow,
         selection: topModel.selection,
         prompt: config.prompt,
         quiet: config.quiet,
@@ -796,6 +797,7 @@ async function main(): Promise<void> {
         base: topModel.baseUrl,
         apiKey: topModel.apiKey,
         maxTokens: topModel.maxTokens,
+        contextWindow: topModel.contextWindow,
         selection: topModel.selection,
         showTools: saved.showTools,
       });

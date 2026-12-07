@@ -5,8 +5,8 @@
 // recovery backbone: the **client process** — not the model — atomically
 // snapshots the real in-memory transcript to `.slask-state/checkpoint.json`
 // on turn start and after every tool call, clears it when a response completes,
-// and restores it on startup. The model may keep a supplementary work-log at
-// `.slask-state/notes.md` (see `checkpointSystemBlock`), but the client-written
+// and restores it on startup. The model keeps a shared plan file at
+// `.slask-state/plan.md` (see `checkpointSystemBlock`), but the client-written
 // transcript remains the authoritative source of truth.
 //
 // Mirrors the conventions of `state.ts::saveState`/`loadState`: atomic
@@ -187,22 +187,25 @@ export async function restoreCheckpoint(
 
 /**
  * Short block telling the model about the client-maintained checkpoint and the
- * optional `.slask-state/notes.md` work-log. Concatenated in `runTurn`'s
+ * shared plan file at `.slask-state/plan.md`. Concatenated in `runTurn`'s
  * `systemPrompt` alongside `fileSystemBlock` / `scheduleSystemBlock` / etc.
  *
  * The checkpoint file is written by the *client*, not the model — the model is
  * told it does not manage it, so there's no schema duplication or
- * model-vs-client contention over who owns the recovery file.
+ * model-vs-client contention over who owns the recovery file. The plan file
+ * (Goal / Subtasks / Next steps) is the model's own durable work-log and
+ * re-orientation anchor across resume.
  */
 export function checkpointSystemBlock(): string {
   return (
-    "Checkpoint & work-log\n" +
+    "Checkpoint & plan file\n" +
     "A checkpoint of this conversation is maintained automatically by the client " +
     "at .slask-state/checkpoint.json; you do not manage it. If you were resumed " +
     "after an interruption, your full history has been restored (including tool " +
-    "results so far) — just continue where you left off. Optionally, keep a " +
-    "scratch work-log at .slask-state/notes.md (create it via write_file or " +
-    "update it via edit_file) with the current goal, key decisions, and next " +
-    "steps; when resumed, read it first to reorient. Keep it concise. \n"
+    "results so far) — just continue where you left off. Keep the running " +
+    "plan at .slask-state/plan.md (create it via write_file, update it via " +
+    "edit_file) with the current goal, subtasks with their criteria, and next " +
+    "steps; when resumed, read it first to reorient and keep it current as you " +
+    "go. Keep it concise.\n"
   );
 }
