@@ -1771,14 +1771,24 @@ export function requiredToolsForRole(): string[] | undefined {
   return REQUIRED_TOOLS[ralphRole()];
 }
 
-/** Does this role get to use tool `name` at all? (Only the splitter is restricted.) */
+/**
+ * Does this role get to use tool `name` at all?
+ *
+ * The splitter is read-only (its two files + split). Separately, the Docker
+ * `run_shell` tool is chat-only: Ralph iterations already have their own
+ * allow-listed `run_command`, and a checker must stay read-only. Otherwise the
+ * checker would be handed the parent turn's full tool list and could execute
+ * arbitrary shell commands, bypassing the allow-list.
+ */
 export function roleMayCall(name: string): boolean {
-  return ralphRole() !== "splitter" || SPLITTER_TOOLS.includes(name);
+  const role = ralphRole();
+  if (name === "run_shell") return role === "chat";
+  return role !== "splitter" || SPLITTER_TOOLS.includes(name);
 }
 
-/** Drop every tool the current role may not use (splitter: only reading its two files + split). */
+/** Drop every tool the current role may not use. */
 export function restrictToolsForRole(tools: OpenAiFunctionTool[]): OpenAiFunctionTool[] {
-  return ralphRole() === "splitter" ? tools.filter((t) => SPLITTER_TOOLS.includes(t.function.name)) : tools;
+  return tools.filter((t) => roleMayCall(t.function.name));
 }
 
 /**
