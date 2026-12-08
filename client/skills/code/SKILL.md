@@ -45,11 +45,12 @@ the model reads to decide whether to use it.
    execution off, or you ran out of tool budget).
    The client then appends an authoritative second line —
    `Verification (client): <state>` — to every coding turn. It is computed from
-   the *actual* `run_command` results and the order of your edits vs checks, so
-   **treat the footer as the source of truth** and never claim `passed` when the
-   client footer says `failed` or `not run`. If `run_command` is **not** enabled,
-   **never claim the check passed** (only bundled-skill `run_skill_script` is
-   then available); say "Verification: *not run* (command execution off in this
+   the *actual* `run_command` / sandbox `run_shell` results and the order of your
+   edits vs checks, so **treat the footer as the source of truth** and never
+   claim `passed` when the client footer says `failed` or `not run`. If you could
+   not run *any* check (command execution off **and** no sandbox / Docker), **never
+   claim the check passed** (only bundled-skill `run_skill_script` is then
+   available); say "Verification: *not run* (no check tool could run in this
    workspace); run the canonical check to confirm." "Done" is honest only after a
    real check exits 0.
 6. **Commit.** Load the `example` skill (`invoke_skill` name `example`) for

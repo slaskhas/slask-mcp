@@ -705,9 +705,9 @@ export async function runTurn(
     spinner.stopDown();
     // Append the client-computed, authoritative verification state when this
     // turn was coding-relevant (mutated a file or ran a check). It is a *fact*
-    // derived from the actual `run_command` results and the order of edits
-    // vs checks — so a model can never report `passed` without a real
-    // zero-exit check after its last edit.
+    // derived from the actual `run_command` / sandbox `run_shell` results and
+    // the order of edits vs checks — so a model can never report `passed`
+    // without a real zero-exit check after its last edit.
     let finalAnswer = answer;
     if (isCodingTurn(toolEvents)) {
       finalAnswer =

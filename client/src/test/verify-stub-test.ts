@@ -5,8 +5,8 @@
 // This is the stub-model scenario the plan asks for: edit two files, fail a
 // check, repair, re-run, and report success only after a zero exit. The
 // client's authoritative footer (`Verification (client): …`) is computed from
-// the actual `run_command` results and the *order* of edits vs checks, so it
-// cannot be gamed by a model's self-report.
+// the actual `run_command` / sandbox `run_shell` results and the *order* of
+// edits vs checks, so it cannot be gamed by a model's self-report.
 //
 // Covers:
 //   * full cycle — two file edits → failing check → repair → passing re-run
@@ -552,11 +552,22 @@ try {
     const noPkgBlock = verificationSystemBlock({ fromPackageJson: false, canonical: undefined, typecheck: undefined, build: undefined, test: undefined, lint: undefined });
     assert(noPkgBlock.includes("No `package.json` scripts were found"), `no-pkg fallback`);
 
-    // 6c. checkExitCode.
-    assert(checkExitCode("exit 0") === 0, "exit 0");
-    assert(checkExitCode("exit 2\nTypeError: bad\n") === 2, "exit 2");
-    assert(checkExitCode("exit -1") === -1, "negative");
-    assert(checkExitCode("timed out after 30s\nbody\n") === null, "timed out");
+    // 6c. checkExitCode — both the direct `run_command` format (`exit N`) and the
+    // sandbox `run_shell` format (`exit code: N`), anchored at the start so
+    // trailing diagnostics can't fake an exit code.
+    assert(checkExitCode("exit 0") === 0, "run_command exit 0");
+    assert(checkExitCode("exit 2\nTypeError: bad\n") === 2, "run_command exit 2");
+    assert(checkExitCode("exit -1") === -1, "run_command negative");
+    assert(checkExitCode("exit code: 0\n--- stdout ---\nok\n") === 0, "run_shell exit 0");
+    assert(checkExitCode("exit code: 2\n--- stderr ---\nTypeError: bad\n") === 2, "run_shell exit 2");
+    assert(checkExitCode("exit code: 124 (timed out)") === 124, "run_shell timed out");
+    assert(checkExitCode("exit code: 127\n--- stderr ---\ncould not start docker") === 127, "run_shell docker-down");
+    assert(checkExitCode("exit 0\nbody mentions exit 1") === 0, "anchored: first line wins");
+    assert(checkExitCode("exit code: 0\n--- stdout ---\nexit 1") === 0, "run_shell: first line wins");
+    assert(checkExitCode("timed out after 30s\nbody\n") === null, "run_command timed out");
+    assert(checkExitCode("--- stdout ---\nexit 0") === null, "exit must be first");
+    assert(checkExitCode("ok, then exit 0\nexit 2") === null, "run_command: exit must be first");
+    assert(checkExitCode("ok, then exit code: 0\nexit code: 2") === null, "run_shell: exit code must be first");
     assert(checkExitCode("") === null, "empty");
     assert(checkExitCode("not a result") === null, "no match");
 
@@ -591,10 +602,20 @@ try {
       "passed",
       "fail -> repair -> pass",
     );
+    // `run_shell` (sandbox) is a first-class check: same state logic and the
+    // same ordering rule as `run_command`, but its exit code is `exit code: N`.
+    assertState([ev("run_shell", "exit code: 0\n--- stdout ---\nok\n")], "passed", "run_shell, no edits, pass");
+    assertState([ev("run_shell", "exit code: 2\n--- stderr ---\nTypeError: bad\n")], "failed", "run_shell, no edits, fail");
+    assertState([ev("write_file", "ok"), ev("run_shell", "exit code: 0")], "passed", "edit then run_shell pass");
+    assertState([ev("write_file", "ok"), ev("run_shell", "exit code: 2")], "failed", "edit then run_shell fail");
+    assertState([ev("write_file", "ok"), ev("run_shell", "exit code: 0"), ev("edit_file", "ok")], "not run", "run_shell pass then a later edit");
+    assertState([ev("run_shell", "could not start docker — is Docker installed?")], "not run", "run_shell with no parseable exit code counts as no check");
+
     assert(isCodingTurn([ev("write_file", "ok")]), "mutation is a coding turn");
-    assert(isCodingTurn([ev("run_command", "exit 0")]), "real check is a coding turn");
+    assert(isCodingTurn([ev("run_command", "exit 0")]), "run_command is a coding turn");
+    assert(isCodingTurn([ev("run_shell", "exit code: 0")]), "run_shell is a coding turn");
     assert(!isCodingTurn([ev("read_file", "x")]), "read is not coding-relevant");
-    assert(!isCodingTurn([ev("run_command", "timed out after 30s")]), "timed-out is not a coding turn");
+    assert(!isCodingTurn([ev("run_command", "timed out after 30s")]), "run_command timed-out is not a coding turn");
 
     // 6e. parseVerificationState (model claim, not the client footer).
     assert(parseVerificationState("x\nVerification: passed") === "passed", "claim passed");
