@@ -82,11 +82,24 @@ import {
   runRalphRepl,
 } from "./ralph.js";
 import {
+  COMMAND_TOOL_NAMES,
+  callCommandTool,
+  commandSystemBlock,
+  commandTools,
+} from "./command.js";
+import {
   SUBAGENT_TOOL_NAME,
   runSubagent,
   subagentSystemBlock,
   subagentTool,
 } from "./subagent.js";
+import {
+  checkCommands,
+  computeVerificationState,
+  isCodingTurn,
+  verificationSystemBlock,
+  type VerifyEvent,
+} from "./verify.js";
 
 // ---------------------------------------------------------------------------
 // colors (tiny dependency-free ANSI helper)
@@ -556,6 +569,10 @@ export async function runTurn(
   opts: { answerOnly?: boolean; checkpoint?: TurnCheckpoint } = {},
 ): Promise<string | null> {
   const { openai, openaiTools, skills, model, baseDir } = state;
+  // This repo's actual checks (from its `package.json`), used to (a) name the
+  // exact check command the model should run and (b) compute the authoritative
+  // `Verification (client):` state appended after the turn.
+  const checks = await checkCommands(baseDir);
   const systemPrompt =
     SYSTEM_PROMPT +
     planningSystemBlock() +
@@ -563,6 +580,8 @@ export async function runTurn(
     fileSystemBlock() +
     scheduleSystemBlock() +
     ralphSystemBlock() +
+    commandSystemBlock(baseDir) +
+    verificationSystemBlock(checks) +
     subagentSystemBlock() +
     checkpointSystemBlock();
   const tools = restrictToolsForRole([
@@ -570,6 +589,7 @@ export async function runTurn(
     ...fileTools(),
     ...scheduleTools(),
     ...ralphTools(),
+    ...commandTools(baseDir),
     ...(skills.length > 0 ? [skillTool(skills), runScriptTool(skills)] : []),
     subagentTool(),
   ]);
@@ -585,6 +605,9 @@ export async function runTurn(
     }
     if (SCHEDULE_TOOL_NAMES.includes(name)) {
       return callScheduleTool(name, args);
+    }
+    if (COMMAND_TOOL_NAMES.includes(name)) {
+      return callCommandTool(baseDir, name, args);
     }
     if (RALPH_TOOL_NAMES.includes(name)) {
       return callRalphTool(baseDir, name, args);
@@ -614,11 +637,19 @@ export async function runTurn(
     return callToolBy(name, state.registry, args);
   };
 
+  // Collect the turn's tool events (name + result) so we can compute the
+  // authoritative `Verification (client):` state, while still printing the
+  // `▸ tool(args)` trace when the user has it enabled.
+  const toolEvents: VerifyEvent[] = [];
+  const showToolsEnabled = !opts.answerOnly && state.showTools !== false;
   const onToolCall = (rec: ToolCallRecord) => {
-    spinner.stopDown();
-    console.log(color("yellow", `  ▸ ${rec.name}(${JSON.stringify(rec.args)})`));
-    console.log(color("dim", `      ${rec.resultText.replace(/\n/g, "\n      ")}`));
-    spinner.start("thinking…");
+    toolEvents.push({ name: rec.name, resultText: rec.resultText });
+    if (showToolsEnabled) {
+      spinner.stopDown();
+      console.log(color("yellow", `  ▸ ${rec.name}(${JSON.stringify(rec.args)})`));
+      console.log(color("dim", `      ${rec.resultText.replace(/\n/g, "\n      ")}`));
+      spinner.start("thinking…");
+    }
   };
 
   const onSubagentToolCall = (rec: ToolCallRecord) => {
@@ -656,14 +687,24 @@ export async function runTurn(
         maxResultChars,
       },
       history,
-      opts.answerOnly || state.showTools === false ? undefined : onToolCall,
+      onToolCall,
       (transcript) => opts.checkpoint?.progress?.(transcript)
     );
     spinner.stopDown();
-    history.push({ role: "assistant", content: answer });
+    // Append the client-computed, authoritative verification state when this
+    // turn was coding-relevant (mutated a file or ran a check). It is a *fact*
+    // derived from the actual `run_command` results and the order of edits
+    // vs checks — so a model can never report `passed` without a real
+    // zero-exit check after its last edit.
+    let finalAnswer = answer;
+    if (isCodingTurn(toolEvents)) {
+      finalAnswer =
+        `${answer}\nVerification (client): ${computeVerificationState(toolEvents)}`;
+    }
+    history.push({ role: "assistant", content: finalAnswer });
     // Turn completed: clear the checkpoint — nothing left to recover.
     await opts.checkpoint?.finish?.(true);
-    return answer;
+    return finalAnswer;
   } catch (err) {
     spinner.stop();
     const reason = err instanceof Error ? err.message : String(err);

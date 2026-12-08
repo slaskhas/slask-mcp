@@ -39,6 +39,16 @@ change, re-run `npm run build`, but you never need to re-link. Undo with `npm
 unlink` (from `client/`). If you only ever run from inside `client/`, skip
 this — `npx slask-client …` already covers it.
 
+### Tests
+
+`npm run build && npm test` is the canonical pre-change check: build, then the
+full offline test suite. `npm test` runs the same suites as `npm run test:all`;
+tests execute from the compiled `dist/test/*.js`, so a build is required first.
+`npm run test:<area>` runs one area (`skills`, `cli`, `servers`, `ralph`, …).
+`npm run test:agent` is the agent-loop smoke test, which needs a live MCP
+server at `MCP_URL` (default `http://127.0.0.1:9000/mcp`) and is not part of the
+offline suite.
+
 ### Run
 
 After a build, three equivalent ways to launch the CLI — all of them run
@@ -645,6 +655,46 @@ task list (it also has `ralph_*` tools, so "plan a research run on X" works);
   start the client from anywhere/scripts: `slask-client -C ~/proj ralph run api`.
   `.env`, `mcp.json`, skills, file tools and the schedule file follow it too.
 
+## Command execution & threat model
+
+The client ships a built-in **`run_command`** tool (no shell) that lets the agent run
+one allow-listed program directly against the project directory. For ordinary chat it
+is **off by default** and is a guardrail, **not a sandbox**.
+
+**How command execution is enabled.**
+
+- **Chat (opt-in, per workspace).** Create `.slask/command.enabled` in the launch
+  directory (it may be empty, or hold `{"allow":["git","npm"],"timeout":60}`), or set
+  `SLASK_COMMAND_ENABLED=true`. A fresh workspace starts with it off.
+- **Ralph worker (always on).** The worker always gets `run_command`; its allow-list
+  comes from `SLASK_RALPH_ALLOW` (or the run config) and its timeout from
+  `SLASK_RUN_COMMAND_TIMEOUT_S`.
+- `SLASK_COMMAND_ALLOW` / `SLASK_COMMAND_TIMEOUT_S` override the chat defaults.
+
+**Threat model (stated honestly).**
+
+- **No shell.** Commands are argv-tokenized (single/double quotes, backslash escapes)
+  and run directly — never through `sh -c`. Pipes (`|`), redirection (`<`/`>`/`>>`),
+  `;`, and `&&`/`||`/`&` are rejected: one program per call.
+- **Allow-listed programs only.** `argv[0]` must be in the allow-list (bare program
+  names only; an absolute or relative *path* will not match a bare-name allow-list).
+  The allow-list is a *convenience* boundary, **not a security boundary**: allow-listed
+  tools such as `npm`, `pnpm`, `npx`, `git`, `tsc` and `make` invoke the project's
+  *own* code — `package.json` scripts, `postinstall`/`prestart` hooks, `.git` hooks,
+  Makefiles — so they can read and write the filesystem beyond what their arguments say.
+  Treat it as a guardrail against typos and against arbitrary executables, **not** as
+  defense against a compromised or malicious project.
+- **Best-effort workspace confinement.** The child runs with `cwd` = the launch
+  directory. There is no escape through the executable itself (bare-name allow-list),
+  but a permitted tool can still touch files inside or outside the launch directory
+  through its own logic.
+- **Time- and output-bounded.** The process is `SIGKILL`ed after the timeout and output
+  is tail-capped, so a hung or spewing command cannot hang the chat or blow up the
+  transcript.
+- **Disabled calls are actionable.** When chat command execution is off, a call to
+  `run_command` returns a model-actionable error that tells the model how to enable it
+  and explicitly says **not** to claim a check passed until one actually runs.
+
 ## Options & environment
 
 | Command           | Flag| Env var        | Description                                                                                                 |
@@ -658,6 +708,9 @@ task list (it also has `ralph_*` tools, so "plan a research run on X" works);
 | OPENAI_API_KEY    |     | OPENAI_API_KEY | openai api key; only needed for the real openai endpoint (see API_BASE note)                                |
 |                   |     | OPENAI_MODEL   | legacy model name (checked after MODEL)                                                                     |
 |                   |     | MAX_CONTEXT_TOKENS | the model's context window in tokens (default 32000); Ralph sizes every iteration, incl. task splits, to it |
+|                   |     | SLASK_COMMAND_ENABLED | set to `true` to enable chat `run_command` (workspace-level; otherwise use the `.slask/command.enabled` file) |
+|                   |     | SLASK_COMMAND_ALLOW | chat allow-list override, comma-separated bare names (e.g. `git,npm`) |
+|                   |     | SLASK_COMMAND_TIMEOUT_S | chat per-command timeout override, in seconds (default 300) |
 
 
 ## How the agent loop works

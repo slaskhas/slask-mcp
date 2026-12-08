@@ -446,7 +446,12 @@ try {
     const answer = await runTurn(state, "create hello.txt containing hi, read it, then edit it to hello, world", history, spinner);
     const stdout = out.text();
     out.stop();
-    assert(answer === "Done.", `answer: ${JSON.stringify(answer)}`);
+    // A write_file/edit_file is a mutation, so the client appends its
+    // authoritative footer. No run_command ran here, so the state is "not run".
+    assert(
+      answer === "Done.\nVerification (client): not run",
+      `answer: ${JSON.stringify(answer)}`
+    );
     assert(history.length === 2, `history length: ${history.length}`);
     // The file on disk must be the *edited* content — proving the full
     // write → read → edit round-trip hit the real filesystem in workDir.
@@ -1156,7 +1161,12 @@ try {
       history,
       new Spinner(),
     );
-    assert(answer === "Plan written to .slask-state/plan.md.", `answer: ${JSON.stringify(answer)}`);
+    // A write_file is a mutation, so the client appends its footer; no check
+    // ran, so the state is "not run".
+    assert(
+      answer === "Plan written to .slask-state/plan.md.\nVerification (client): not run",
+      `answer: ${JSON.stringify(answer)}`
+    );
     const content = await readFile(planPath, "utf8");
     assert(content.includes("## Goal"), `plan missing Goal: ${JSON.stringify(content)}`);
     assert(content.includes("## Subtasks"), `plan missing Subtasks: ${JSON.stringify(content)}`);

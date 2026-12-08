@@ -7,11 +7,16 @@ Run these from the project root (the directory you were launched from).
 - **Typecheck** (fast, no emit): `npm run typecheck`
 - **Build**: `npm run build` (writes `dist/`; everything ships as compiled
   ESM — run from `dist`, not `src`)
-- **Test**: `npm run build && npm test` (tests are in `src/test` but are *run*
-  from `dist/test/*.js`, so a build is required first; a bare `npm test` on a
-  stale build tests the wrong code)
-- **Area tests**: `npm run test:skills`, `test:ralph`, …; **full suite**:
-  `npm run test:all`
+- **Canonical check**: `npm run build && npm test`. `npm test` now runs the full
+  offline suite (same set as `npm run test:all`); tests live in `src/test` but
+  are *run* from `dist/test/*.js`, so a build is required first. A bare `npm test`
+  on a stale build tests the wrong code.
+- **Area tests**: `npm run test:skills`, `test:ralph`, `test:command`,
+  `test:verify`, …; **full suite**:
+  `npm run test:all` (identical to `npm test`).
+- **Live agent-loop smoke test**: `npm run test:agent` — needs a running MCP
+  server at `MCP_URL` (default `http://127.0.0.1:9000/mcp`); not part of the
+  offline suite.
 - After a change, run typecheck plus the tests that cover the touched area, then
   build to confirm nothing is left behind.
 
@@ -28,3 +33,10 @@ Run these from the project root (the directory you were launched from).
 - **Tests are stub-based**: `*-stub-test.ts` tests set up a throwaway temp
   directory with synthetic fixtures (synthetic skills, a stubbed agent), not
   the real repo state, so they must stay fast and dependency-free.
+- **Verification footer (client, not the model)**: after every coding turn the
+  client appends `Verification (client): <state>` (`passed`/`failed`/`not run`),
+  computed from the *actual* `run_command` exit codes plus the order of edits vs
+  checks (`src/verify.ts`: `computeVerificationState` / `isCodingTurn`). A check
+  only counts if it ran *after* the last `write_file`/`edit_file`. The model's
+  own `Verification: …` line is just a claim; this footer is the fact the user
+  and the tests trust — never treat the model's claim as authoritative.

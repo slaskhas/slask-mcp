@@ -27,10 +27,29 @@ the model reads to decide whether to use it.
 4. **Implement in small coherent edits.** One logical change per edit. Match the
    file's indentation, style, and error-handling; do not "clean up" unrelated
    code while you are here. Prefer `edit_file` (targeted) over `write_file`;
-   use `append_file` when adding to a large file.
-5. **Verify and prove it.** Run the check from `references/commands.md`
-   (typecheck plus the relevant tests) and show the relevant output. Do not
-   claim success without running it; on failure, fix and re-run.
+   to append to a large file use `write_file` with `append: true` (first chunk
+   with the default overwrite, then each following chunk with `append: true`).
+5. **Verify — and report it honestly.** The client names this repo's checks in
+   your system prompt (from its `package.json`: `typecheck`/`build`/`test`/`lint`
+   plus the canonical full check). Run the relevant one via the built-in
+   `run_command` tool when command execution is **enabled** for this workspace
+   (off by default for a fresh chat; on via the `.slask/command.enabled` file or
+   `SLASK_COMMAND_ENABLED=true`), or via a configured MCP command tool when one
+   is present. Show the relevant output, then **end your final answer with
+   exactly one line** — `Verification: passed` only if the check you ran
+   *after your last edit* exited 0; `Verification: failed` with the key
+   diagnostic lines + exit code, then fix and re-run in this same turn;
+   `Verification: not run` when no check ran after your last edit (command
+   execution off, or you ran out of tool budget).
+   The client then appends an authoritative second line —
+   `Verification (client): <state>` — to every coding turn. It is computed from
+   the *actual* `run_command` results and the order of your edits vs checks, so
+   **treat the footer as the source of truth** and never claim `passed` when the
+   client footer says `failed` or `not run`. If `run_command` is **not** enabled,
+   **never claim the check passed** (only bundled-skill `run_skill_script` is
+   then available); say "Verification: *not run* (command execution off in this
+   workspace); run the canonical check to confirm." "Done" is honest only after a
+   real check exits 0.
 6. **Commit.** Load the `example` skill (`invoke_skill` name `example`) for
    message format: imperative subject under 50 chars, one logical change per
    commit, and the attribution line.

@@ -36,6 +36,7 @@ import { join, relative, resolve } from "node:path";
 import { runCliChild } from "./child.js";
 import type { ChildProcess } from "./child.js";
 import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
+import { DEFAULT_ALLOW, callCommandTool } from "./command.js";
 import {
   DEFAULT_CONTEXT_TOKENS,
   envContextTokens,
@@ -182,9 +183,6 @@ export function limitsOf(cfg: Partial<RalphConfig>, modelMaxContext?: number): {
     maxItems: Math.min(8, Math.max(3, Math.floor(contextTokens / 10000))),
   };
 }
-export const DEFAULT_ALLOW = [
-  "git", "npm", "pnpm", "npx", "node", "tsc", "cargo", "python3", "make", "ls", "cat",
-];
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -1492,78 +1490,15 @@ async function clearVerdict(dir: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// run_command: allow-listed, no shell (enabled only inside a ralph run)
+// run_command: allow-listed, no shell
 // ---------------------------------------------------------------------------
-
-const SHELL_TOKENS = new Set(["&&", "||", "|", ";", ">", ">>", "<", "&"]);
-
-/** Split a command line into argv (single/double quotes, backslash escapes). */
-export function tokenize(line: string): string[] {
-  const out: string[] = [];
-  let cur = "";
-  let has = false;
-  let quote: string | null = null;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-      else if (ch === "\\" && quote === '"' && i + 1 < line.length) cur += line[++i];
-      else cur += ch;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      has = true;
-    } else if (/\s/.test(ch)) {
-      if (has || cur) out.push(cur);
-      cur = "";
-      has = false;
-    } else if (ch === "\\" && i + 1 < line.length) {
-      cur += line[++i];
-      has = true;
-    } else {
-      cur += ch;
-      has = true;
-    }
-  }
-  if (quote) throw new Error("unterminated quote in command");
-  if (has || cur) out.push(cur);
-  return out;
-}
-
-async function runCommand(base: string, command: string): Promise<string> {
-  const argv = tokenize(command);
-  if (argv.length === 0) throw new Error("`command` is empty");
-  const bad = argv.find((a) => SHELL_TOKENS.has(a));
-  if (bad) throw new Error(`there is no shell: "${bad}" is not supported — run one command per call`);
-  const allow = (process.env.SLASK_RALPH_ALLOW ?? DEFAULT_ALLOW.join(",")).split(",").filter(Boolean);
-  if (!allow.includes(argv[0])) {
-    throw new Error(`command "${argv[0]}" is not allowed (allowed: ${allow.join(", ")})`);
-  }
-  const timeoutS = Number.parseInt(process.env.SLASK_RUN_COMMAND_TIMEOUT_S ?? "", 10) || 300;
-  return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), { cwd: base, stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    const sink = (b: Buffer) => {
-      output += b.toString("utf8");
-      if (output.length > 200_000) output = output.slice(-100_000);
-    };
-    child.stdout.on("data", sink);
-    child.stderr.on("data", sink);
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutS * 1000);
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      reject(new Error(`could not run ${argv[0]}: ${e.message}`));
-    });
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      const body = tail(output, 32_000);
-      resolve(`${timedOut ? `timed out after ${timeoutS}s` : `exit ${code}`}${body ? `\n${body}` : ""}`);
-    });
-  });
-}
+// The allow-list, argv tokenizer, and no-shell runner now live in command.ts
+// (the chat-side opt-in tool reuses the same implementation). Re-exported here
+// so `import { tokenize } from "./ralph.js"` (tests) and `SHELL_TOKENS` keep
+// working. The worker's `run_command` routes to `callCommandTool` (see
+// callRalphTool below), which reads `SLASK_RALPH_ALLOW` /
+// `SLASK_RUN_COMMAND_TIMEOUT_S` exactly as before.
+export { tokenize, SHELL_TOKENS } from "./command.js";
 
 // ---------------------------------------------------------------------------
 // tools (agent-invocable) — same pattern as schedule.ts
@@ -1586,7 +1521,7 @@ const ROLE_TOOLS: Record<Role, string[]> = {
 
 export const RALPH_TOOL_NAMES = [
   "ralph_list", "ralph_status", "ralph_create", "ralph_add_task", "ralph_configure", "ralph_start", "ralph_stop",
-  "ralph_note", "ralph_complete_task", "ralph_split_task", "ralph_verdict", "run_command",
+  "ralph_note", "ralph_complete_task", "ralph_split_task", "ralph_verdict",
 ];
 
 const RUN_PROP = {
@@ -1814,7 +1749,7 @@ export async function callRalphTool(
       return text(`verdict recorded: ${v.pass ? "pass" : "fail"}`);
     }
     case "run_command":
-      return text(await runCommand(base, str(args.command)));
+      return callCommandTool(base, name, args);
     default:
       throw new Error("unknown ralph tool " + JSON.stringify(name));
   }
