@@ -126,21 +126,35 @@ export interface VerifyEvent {
 /** Tool names that *mutate* code — a check must run after the last of these to count. */
 export const CODE_MUTATIONS = new Set(["write_file", "edit_file"]);
 
-/** Parse a `run_command` result into its exit code, or null (error / no exit code). */
+/** Tool names that *verify* code — a check is a `run_command` or sandbox
+ * `run_shell` result carrying a parseable exit code. The footer counts a
+ * check only when the model actually invoked one of these tools. */
+export const CHECK_TOOL_NAMES = new Set(["run_command", "run_shell"]);
+
+/**
+ * Parse a check result (`run_command` or `run_shell`) into its exit code, or
+ * null (error / no exit code).
+ *
+ * `run_command` reports `exit <code>`; the sandbox `run_shell` reports
+ * `exit code: <code>` (followed by `--- stdout ---` / `--- stderr ---` blocks).
+ * Both are anchored at the start of the text, so later diagnostic output can
+ * never fake an exit code. */
 export function checkExitCode(resultText: string): number | null {
-  const m = resultText.match(/^exit (-?\d+)/);
+  const m =
+    resultText.match(/^exit code:\s*(-?\d+)/) ??
+    resultText.match(/^exit (-?\d+)/);
   return m ? Number(m[1]) : null;
 }
 
 /**
  * Compute the *authoritative* verification state for a turn from its tool events.
  *
- * A `run_command` "verifies" the turn only if it is a real exit-code result
- * (`^exit N`) **and** it ran *after* the last file mutation.
+ * A check "verifies" the turn only if it is a real `run_command` or sandbox
+ * `run_shell` exit-code result **and** it ran *after* the last file mutation.
  *   - `passed`  : the last such check exited 0.
  *   - `failed`  : the last such check exited non-zero.
  *   - `not run` : no check ran after the last edit (no check at all, edits-after-a-
- *     check, or the check couldn't be executed — e.g. command execution OFF).
+ *     check, or no check tool was available / executable).
  */
 export function computeVerificationState(events: VerifyEvent[]): VerificationState {
   let lastMutationIdx = -1;
@@ -149,7 +163,7 @@ export function computeVerificationState(events: VerifyEvent[]): VerificationSta
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     if (CODE_MUTATIONS.has(e.name)) lastMutationIdx = i;
-    if (e.name === "run_command") {
+    if (CHECK_TOOL_NAMES.has(e.name)) {
       const code = checkExitCode(e.resultText);
       if (code !== null) {
         lastCheckCode = code;
@@ -166,7 +180,7 @@ export function computeVerificationState(events: VerifyEvent[]): VerificationSta
 /** Whether a turn is coding-relevant (a mutation or a real check ran) — i.e. worth a footer. */
 export function isCodingTurn(events: VerifyEvent[]): boolean {
   return events.some(
-    (e) => CODE_MUTATIONS.has(e.name) || (e.name === "run_command" && checkExitCode(e.resultText) !== null),
+    (e) => CODE_MUTATIONS.has(e.name) || (CHECK_TOOL_NAMES.has(e.name) && checkExitCode(e.resultText) !== null),
   );
 }
 

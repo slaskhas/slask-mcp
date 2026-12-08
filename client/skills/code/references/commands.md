@@ -39,8 +39,9 @@ checks as unrun rather than claiming success.
   the real repo state, so they must stay fast and dependency-free.
 - **Verification footer (client, not the model)**: after every coding turn the
   client appends `Verification (client): <state>` (`passed`/`failed`/`not run`),
-  computed from the *actual* `run_command` exit codes plus the order of edits vs
-  checks (`src/verify.ts`: `computeVerificationState` / `isCodingTurn`). A check
+  computed from the *actual* `run_command` / `run_shell` exit codes plus the
+  order of edits vs checks (`src/verify.ts`: `computeVerificationState` /
+  `isCodingTurn`). A check
   only counts if it ran *after* the last `write_file`/`edit_file`. The model's
   own `Verification: …` line is just a claim; this footer is the fact the user
   and the tests trust — never treat the model's claim as authoritative.
