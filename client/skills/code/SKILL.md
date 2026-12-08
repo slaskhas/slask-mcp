@@ -35,7 +35,9 @@ the model reads to decide whether to use it.
    `run_command` tool when command execution is **enabled** for this workspace
    (off by default for a fresh chat; on via the `.slask/command.enabled` file or
    `SLASK_COMMAND_ENABLED=true`), or via a configured MCP command tool when one
-   is present. Show the relevant output, then **end your final answer with
+   is present. When the built-in `run_shell` tool is available, it is an
+   alternative: it runs the same checks in a disposable Docker sandbox with the
+   launch directory mounted at `/workspace` (Docker must be running). Show the relevant output, then **end your final answer with
    exactly one line** — `Verification: passed` only if the check you ran
    *after your last edit* exited 0; `Verification: failed` with the key
    diagnostic lines + exit code, then fix and re-run in this same turn;
