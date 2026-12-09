@@ -8,10 +8,11 @@
 // (no TUI lib). `runOneShot` runs a single agent turn for a prompt and exits,
 // used by the `--prompt` flag.
 //
-// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /schedule add|list|rm  /ralph  /quit /exit /q
+// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /snapshot  /undo  /schedule add|list|rm  /ralph  /quit /exit /q
 
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
+import { relative } from "node:path";
 
 import { OpenAI } from "openai";
 import { printTools } from "./client.js";
@@ -37,6 +38,7 @@ import {
   restoreCheckpoint,
   saveCheckpoint,
 } from "./checkpoint.js";
+import { clearSnapshot, loadSnapshot, restoreSnapshot } from "./snapshot.js";
 import type {
   CallToolResult,
   ConversationMessage,
@@ -58,6 +60,7 @@ import {
   callFileTool,
   fileSystemBlock,
   fileTools,
+  resetFileState,
 } from "./files.js";
 import {
   SANDBOX_TOOL_NAMES,
@@ -212,6 +215,8 @@ const REPLY_HELP = [
   "  /reset    clear the conversation history",
   "  /compact  summarize the conversation so far, reclaiming context",
   "  /plan     view the in-chat plan file (.slask-state/plan.md, created for big/planning tasks)",
+  "  /snapshot list the files the client has tracked in its undo snapshot",
+  "  /undo     revert the client's tracked file changes (restores originals, deletes new files)",
   "  /model    switch the active model to a catalog model (/model <provider/id>; bare /model lists them)",
   "  /budget set the per-turn tool cap (/budget <N>; bare shows the current cap)",
   "  /verbose show or hide the tool-call trace (/verbose on|off; bare shows the state)",
@@ -327,7 +332,8 @@ export function parseScheduleCmd(line: string): ScheduleParse | null {
 // ---------------------------------------------------------------------------
 const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
-  "compact", "summarize", "plan", "model", "budget", "verbose", "schedule", "ralph",
+  "compact", "summarize", "plan", "snapshot", "undo",
+  "model", "budget", "verbose", "schedule", "ralph",
   "quit", "exit",
 ];
 // Kept in sync with parseScheduleCmd (below) and the /schedule help text.
@@ -965,9 +971,51 @@ export async function startChat({
       if (cmd === "/reset" || cmd === "/clear" || cmd === "/c") {
         process.stdout.write("\n");
         history.length = 0;
-        // /reset discards the pending recovery snapshot too.
+        // /reset discards the pending recovery snapshot, the undo snapshot, and
+        // the read-tracking baseline (a new conversation starts fresh).
         await clearCheckpoint(cwd);
+        await clearSnapshot(cwd);
+        resetFileState();
         console.log(color("dim", "  history cleared.\n"));
+        return loop();
+      }
+      // /undo — revert the files the client tracked since the last reset: write
+      // back originals for files that existed before, delete brand-new files,
+      // then discard the snapshot.
+      if (cmd === "/undo") {
+        process.stdout.write("\n");
+        const snap = await loadSnapshot(cwd);
+        const tracked = Object.keys(snap.entries);
+        if (tracked.length === 0) {
+          console.log(color("dim", "  nothing to undo (no files tracked).\n"));
+          return loop();
+        }
+        const res = await restoreSnapshot(cwd);
+        await clearSnapshot(cwd);
+        console.log(color("green", `  undone ${res.restored.length} file(s):`));
+        for (const f of res.restored) {
+          console.log("    " + relative(cwd, f));
+        }
+        if (res.failed.length > 0) {
+          console.log(color("red", `  ${res.failed.length} file(s) failed:`));
+          for (const f of res.failed) console.log(color("red", "    " + relative(cwd, f)));
+        }
+        return loop();
+      }
+      // /snapshot — list the files in the running undo snapshot.
+      if (cmd === "/snapshot") {
+        process.stdout.write("\n");
+        const snap = await loadSnapshot(cwd);
+        const tracked = Object.keys(snap.entries);
+        if (tracked.length === 0) {
+          console.log(color("dim", "  no files tracked in the running snapshot.\n"));
+          return loop();
+        }
+        console.log(color("green", "running snapshot — " + tracked.length + " file(s):"));
+        for (const f of tracked) {
+          const e = snap.entries[f];
+          console.log("  " + (e.existedBefore ? "keep   " : "new    ") + relative(cwd, f));
+        }
         return loop();
       }
       if (cmd === "/compact" || cmd === "/summarize") {

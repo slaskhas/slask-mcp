@@ -1002,6 +1002,52 @@ const defaultExec = (cmd: string, cwd: string, timeoutMs: number): Promise<ExecR
     });
   });
 
+/** Paths git reports as dirty (porcelain v1; a rename line yields the new path). `null` when not a git repo. */
+async function porcelainPaths(exec: NonNullable<RunRalphOptions["execFn"]>, base: string): Promise<string[] | null> {
+  const s = await exec("git status --porcelain", base, 30_000);
+  if (s.code !== 0) return null;
+  const paths = s.output
+    .split("\n")
+    .map((l) => l.slice(2).trim())
+    .filter(Boolean)
+    .map((p) => p.split(" -> ").pop() ?? "");
+  return paths.filter(Boolean);
+}
+
+/** Never stage: git metadata, the transcript checkpoint dir, and all of ralph's own run state (dirty on every run). */
+function isProtectedStatePath(p: string): boolean {
+  return (
+    p === ".git" || p.startsWith(".git/") ||
+    p === ".slask-state" || p.startsWith(".slask-state/") ||
+    p === STATE_DIR || p.startsWith(STATE_DIR + "/")
+  );
+}
+
+/** Files the client changed since the run's start: current dirty − pre-existing baseline − protected state. */
+async function taskFilesForCommit(
+  exec: NonNullable<RunRalphOptions["execFn"]>,
+  base: string,
+  baseline: Set<string>,
+): Promise<string[] | null> {
+  const current = await porcelainPaths(exec, base);
+  if (current === null) return null;
+  return current.filter((p) => !baseline.has(p) && !isProtectedStatePath(p));
+}
+
+/** Stage exactly `files` (allowing deletions) and commit; no-op when the list is empty. */
+async function commitScoped(
+  exec: NonNullable<RunRalphOptions["execFn"]>,
+  base: string,
+  files: string[],
+  message: string,
+): Promise<string> {
+  if (files.length === 0) return "nothing to commit";
+  const add = await exec(`git add --allow-delete -- ${files.map(shq).join(" ")}`, base, 60_000);
+  if (add.code !== 0) return `git add failed: ${tail(add.output, 200)}`;
+  const c = await exec(`git commit -m ${shq(message)}`, base, 60_000);
+  return c.code === 0 ? "committed" : `git commit failed: ${tail(c.output, 200)}`;
+}
+
 /**
  * Env for an iteration child: role/task identity + context-window limits.
  *
@@ -1147,9 +1193,14 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
     const first = await loadPrd(base, name);
     log(`ralph "${name}" [${first.mode}] — ${first.tasks.length} task(s), max ${maxIterations} iteration(s) per task`);
 
-    if (first.mode === "code" && cfg.commit && first.branchName) {
-      const co = await exec(`git checkout ${shq(first.branchName)} || git checkout -b ${shq(first.branchName)}`, base, 30_000);
-      if (co.code !== 0) log(`  ⚠ could not switch to branch ${first.branchName}: ${tail(co.output, 300)}`);
+    let baseline: string[] = [];
+    if (first.mode === "code" && cfg.commit) {
+      if (first.branchName) {
+        const co = await exec(`git checkout ${shq(first.branchName)} || git checkout -b ${shq(first.branchName)}`, base, 30_000);
+        if (co.code !== 0) log(`  ⚠ could not switch to branch ${first.branchName}: ${tail(co.output, 300)}`);
+      }
+      // pre-existing dirty work: commits must stage only what the loop changes
+      baseline = (await porcelainPaths(exec, base)) ?? [];
     }
 
     while (true) {
@@ -1178,9 +1229,9 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
           if (m.code === 0) {
             log(`  ✓ Maintenance complete.`);
             await appendProgress(base, name, `\n## ${new Date().toISOString()} — Maintenance: COMPLETED\n${m.output}`);
-            // Final commit for the maintenance pass
+            // Final commit for the maintenance pass (scoped: only files this run changed)
             if (cfg.commit) {
-              await exec(`git add -A && git commit -m "refactor: final maintenance polish"`, base, 30_000);
+              await commitScoped(exec, base, (await taskFilesForCommit(exec, base, new Set(baseline))) ?? [], "refactor: final maintenance polish");
             }
           } else {
             log(`  ⚠ Maintenance ended with exit ${m.code}`);
@@ -1312,7 +1363,7 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
 
         await savePrd(base, after);
         let commitNote = "";
-        if (after.mode === "code" && cfg.commit) commitNote = await commitTask(exec, base, t);
+        if (after.mode === "code" && cfg.commit) commitNote = await commitTask(exec, base, t, new Set(baseline));
         await appendProgress(base, name, `\n## ${stamp} — ${t.id} ${t.title}: PASS${commitNote ? ` (${commitNote})` : ""}\n${t.notes ?? ""}`);
         log(`  ✓ ${t.id} passes${commitNote ? ` (${commitNote})` : ""}`);
       } else {
@@ -1445,14 +1496,11 @@ async function commitTask(
   exec: NonNullable<RunRalphOptions["execFn"]>,
   base: string,
   t: RalphTask,
+  baseline: Set<string>,
 ): Promise<string> {
-  const st = await exec("git status --porcelain", base, 30_000);
-  if (st.code !== 0) return "not a git repo — commit skipped";
-  if (st.output.trim() === "") return "nothing to commit";
-  const add = await exec(`git add -A -- . ':!${STATE_DIR}/*/iterations' ':!${STATE_DIR}/*/run.*'`, base, 60_000);
-  if (add.code !== 0) return `git add failed: ${tail(add.output, 200)}`;
-  const c = await exec(`git commit -m ${shq(`feat: [${t.id}] - ${t.title}`)}`, base, 60_000);
-  return c.code === 0 ? "committed" : `git commit failed: ${tail(c.output, 200)}`;
+  const files = await taskFilesForCommit(exec, base, baseline);
+  if (files === null) return "not a git repo — commit skipped";
+  return commitScoped(exec, base, files, `feat: [${t.id}] - ${t.title}`);
 }
 
 interface Verdict {

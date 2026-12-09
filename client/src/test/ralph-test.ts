@@ -130,9 +130,13 @@ async function main(): Promise<void> {
     const base = await tmp();
     await createRun(base, { name: "c", mode: "code", check: "npm test", tasks: [{ title: "one" }, { title: "two" }] });
     const cmds: string[] = [];
+    let gitStatusCalls = 0; // 1st call = baseline (user's pre-existing work); later calls see the task's file
     const execFn = async (cmd: string): Promise<ExecResult> => {
       cmds.push(cmd);
-      if (cmd.startsWith("git status")) return ok(" M file.ts\n");
+      if (cmd.startsWith("git status")) {
+        gitStatusCalls += 1;
+        return ok(gitStatusCalls === 1 ? " M file.ts\n" : " M file.ts\nM app.ts\n");
+      }
       return ok();
     };
     const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
@@ -145,8 +149,14 @@ async function main(): Promise<void> {
     assert.equal(out.iterations, 2);
     assert.equal(out.passed, 2);
     assert.equal(cmds.filter((c) => c === "npm test").length, 2);
-    assert.equal(cmds.filter((c) => c.startsWith("git commit")).length, 2);
-    assert.ok(cmds.some((c) => c.includes("feat: [T1] - one")));
+    // task commits (2) + the maintenance pass commit (3): each stages only 'app.ts', never the user's pre-existing work
+    const adds = cmds.filter((c) => c.startsWith("git add"));
+    assert.equal(adds.length, 3);
+    for (const a of adds) assert.match(a, /^git add --allow-delete -- 'app\.ts'$/);
+    const commits = cmds.filter((c) => c.startsWith("git commit"));
+    assert.equal(commits.length, 3);
+    assert.match(commits[0], /feat: \[T1\] - one/);
+    assert.match(commits[2], /final maintenance polish/);
     const progress = await readFile(join(base, ".slask-ralph/c/progress.txt"), "utf8");
     assert.ok(progress.includes("T1 one: PASS") && progress.includes("T2 two: PASS"));
     console.log("PASS test2 — code: claimed + green check -> passes + commit per task");
@@ -983,6 +993,40 @@ async function main(): Promise<void> {
     assert.equal(parse(["-p", "x"]).answerOnly, false);
     assert.equal(parse(["ralph", "reopen", "pr", "T1", "--note", "why"]).ralph.note, "why");
     console.log("PASS test22 — add/reopen a task on a finished research run redoes only it + the report; ralph report");
+    await rm(base, { recursive: true, force: true });
+  }
+
+  // -- test23: scoped staging — pre-existing dirty work untouched; only the task's file is staged ----
+  {
+    const base = await tmp();
+    await createRun(base, { name: "s", mode: "code", check: "npm test", tasks: [{ title: "one" }] });
+    const cmds: string[] = [];
+    let gitStatusCalls = 0;
+    const execFn = async (cmd: string): Promise<ExecResult> => {
+      cmds.push(cmd);
+      if (cmd.startsWith("git status")) {
+        gitStatusCalls += 1;
+        return ok(gitStatusCalls === 1 ? "M user-work.txt\n" : "M user-work.txt\nM app.ts\n");
+      }
+      return ok();
+    };
+    const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
+      assert.ok(a.prompt.includes("npm test"), "worker prompt mentions the check");
+      await asChild(a.env, () => callRalphTool(base, "ralph_complete_task", { summary: "did it" }));
+      return ok();
+    };
+    const out = await runRalph({ base, name: "s", execFn, runAgentFn, log: quiet, autoHandlers: false });
+    assert.equal(out.state, "done");
+    assert.equal(out.passed, 1);
+    const adds = cmds.filter((c) => c.startsWith("git add"));
+    assert.equal(adds.length, 2);
+    for (const a of adds) assert.match(a, /^git add --allow-delete -- 'app\.ts'$/);
+    assert.ok(!cmds.some((c) => c.startsWith("git add -A")), "no blanket git add");
+    const commits = cmds.filter((c) => c.startsWith("git commit"));
+    assert.equal(commits.length, 2);
+    assert.match(commits[0], /feat: \[T1\] - one/);
+    assert.match(commits[1], /final maintenance polish/);
+    console.log("PASS test23 — scoped staging: pre-existing dirty file untouched; only task file + maintenance committed");
     await rm(base, { recursive: true, force: true });
   }
 

@@ -17,6 +17,7 @@
 // `ERROR calling <name>: <message>`, so a refused path is a recoverable step,
 // not a crash.
 
+import { existsSync } from "node:fs";
 import {
   mkdir,
   open,
@@ -33,6 +34,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
+
+import { markRead, markWrite } from "./snapshot.js";
 
 /** Names of the built-in file tools (reused by the UI banner and docs). */
 export const FILE_TOOL_NAMES: string[] = [
@@ -97,6 +100,115 @@ function isText(buf: Buffer): boolean {
 function relOf(baseDir: string, abs: string): string {
   const rel = relative(resolve(baseDir), abs);
   return rel === "" ? "." : rel;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace protection (on top of the two-layer sandbox): client-managed state
+// is write-denied and files that look like secrets are read-denied by default.
+// ---------------------------------------------------------------------------
+
+/**
+ * Paths the model must not write to (relative to the base dir): git metadata
+ * (`.git` + `.git/**`), Ralph run state (`.slask-ralph/**`), and the transcript
+ * checkpoint (`.slask-state/checkpoint.json`). The model's own plan file
+ * (`.slask-state/plan.md`) is deliberately left writable.
+ */
+export function isProtectedWritePath(rel: string): boolean {
+  return (
+    rel === ".git" ||
+    rel.startsWith(".git/") ||
+    rel === ".slask-ralph" ||
+    rel.startsWith(".slask-ralph/") ||
+    rel === ".slask-state/checkpoint.json"
+  );
+}
+
+function denyProtectedWrite(rel: string): void {
+  if (!isProtectedWritePath(rel)) return;
+  let what: string;
+  if (rel === ".git" || rel.startsWith(".git/")) what = "git metadata";
+  else if (rel === ".slask-ralph" || rel.startsWith(".slask-ralph/"))
+    what = "Ralph run state";
+  else what = "the transcript checkpoint";
+  throw new Error(
+    `writing ${rel} is blocked — ${what} is client-managed state and cannot be written to.`,
+  );
+}
+
+// Last-component patterns that flag a file as likely a secret. `*.env` covers
+// `.env` itself; `.env.*` covers `.env.local` and friends.
+const SECRET_SUFFIXES = [".env", ".pem", ".key", ".p12", ".pfx", ".pki"];
+const SECRET_EXACT_NAMES = [
+  "id_rsa",
+  "id_ecdsa",
+  "id_ed25519",
+  "id_dsa",
+  "credentials.json",
+  "credentials.yml",
+  "credentials.toml",
+  "auth.json",
+  "secrets.json",
+];
+const SECRET_ENV_PREFIX = ".env.";
+
+export function isSecretFileName(rel: string): boolean {
+  const name = rel.split("/").pop() ?? "";
+  return (
+    SECRET_SUFFIXES.some((s) => name.endsWith(s)) ||
+    name.startsWith(SECRET_ENV_PREFIX) ||
+    SECRET_EXACT_NAMES.includes(name)
+  );
+}
+
+// Opt-in to reveal secret reads mirrors the command convention
+// (.slask/command.enabled / SLASK_COMMAND_ENABLED).
+export function sensitiveReadsEnabled(baseDir: string): boolean {
+  return (
+    process.env.SLASK_SENSITIVE_ENABLED === "true" ||
+    existsSync(join(baseDir, ".slask", "sensitive.enabled"))
+  );
+}
+
+function denySecretRead(rel: string): void {
+  throw new Error(
+    "reading " +
+      rel +
+      " is blocked — it looks like a secret file. To reveal it, create " +
+      "`.slask/sensitive.enabled` in the workspace (or set " +
+      "SLASK_SENSITIVE_ENABLED=true).",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// read-tracking (criterion 2): remember the mtime/size each file had when it
+// was last read via read_file. A write that would clobber a file whose bytes
+// changed since that read (external modification) is refused.
+// ---------------------------------------------------------------------------
+const fileReadState = new Map<string, { mtime: number; size: number }>();
+
+/** Reset the read-tracking baseline (called by /reset and by tests). */
+export function resetFileState(): void {
+  fileReadState.clear();
+}
+
+function recordRead(abs: string, st: { mtimeMs: number; size: number }): void {
+  fileReadState.set(abs, { mtime: st.mtimeMs, size: st.size });
+}
+
+function checkStaleBeforeWrite(
+  abs: string,
+  st: { mtimeMs: number; size: number },
+  rel: string,
+): void {
+  const prev = fileReadState.get(abs);
+  if (prev === undefined) return; // never read here — nothing to compare against
+  if (prev.mtime !== st.mtimeMs || prev.size !== st.size) {
+    throw new Error(
+      rel +
+        " changed after you last read it (external modification) — re-read the file " +
+        "before writing to it.",
+    );
+  }
 }
 
 /**
@@ -211,6 +323,9 @@ export async function readFileInBase(
     throw new Error(rel + " is a directory");
   }
   await resolveExistingInBase(baseDir, abs);
+  if (isSecretFileName(rel) && !sensitiveReadsEnabled(baseDir)) {
+    denySecretRead(rel);
+  }
 
   const size = st.size;
   const offset = parseOffset(rawOffset);
@@ -219,6 +334,7 @@ export async function readFileInBase(
   const start = Math.min(offset, size);
   const available = size - start;
   if (size === 0 || available === 0) {
+    recordRead(abs, st);
     return {
       path: rel,
       content: "",
@@ -250,6 +366,7 @@ export async function readFileInBase(
     if (buf.length > 0 && !isText(buf)) {
       throw new Error(rel + " is not a plain text file (binary content)");
     }
+    recordRead(abs, st);
     return {
       path: rel,
       content: buf.toString("utf8"),
@@ -294,15 +411,18 @@ export async function editFileInBase(
     throw new Error(rel + " is a directory");
   }
   await resolveExistingInBase(baseDir, abs);
+  denyProtectedWrite(rel);
   if (st.size > MAX_EDIT_BYTES) {
     throw new Error(
       "file is too large to edit: " + st.size + " bytes (limit " + MAX_EDIT_BYTES + ")",
     );
   }
   const replace = String(rawReplace ?? "");
+  checkStaleBeforeWrite(abs, st, rel);
   const content = await readFile(abs, "utf8").catch(() => {
     throw new Error("could not read " + rel);
   });
+  await markRead(baseDir, abs, content, st);
   const matches = content.split(search).length - 1;
   if (matches === 0) {
     throw new Error("no match for the search string in " + rel);
@@ -317,6 +437,8 @@ export async function editFileInBase(
     ? content.split(search).join(replace)
     : content.replace(search, replace);
   await writeFile(abs, next, "utf8");
+  const post = await stat(abs).catch(() => null);
+  if (post !== null) recordRead(abs, post);
   return { path: rel, matched: matches };
 }
 
@@ -364,6 +486,18 @@ export async function writeFileInBase(
   // (writing follows symlinks). Existing-parent symlinks that point outside
   // are caught by the realpath check below.
   await resolveExistingInBase(baseDir, abs);
+  denyProtectedWrite(rel);
+  // Overwrite (append=false) of a file that already exists: refuse it if the
+  // file changed since the model's last read_file, and capture its current
+  // bytes as the pre-write content for the undo snapshot (markRead skips if
+  // already present, so only the first/original content is kept).
+  if (!append && st !== null) {
+    checkStaleBeforeWrite(abs, st, rel);
+    const prev = await readFile(abs, "utf8").catch(() => {
+      throw new Error("could not read " + rel + " before overwriting it");
+    });
+    await markRead(baseDir, abs, prev, st);
+  }
   const realParent = await resolveExistingInBase(baseDir, dirname(abs));
   await mkdir(realParent, { recursive: true });
   if (append) {
@@ -371,10 +505,18 @@ export async function writeFileInBase(
   } else {
     await writeFile(abs, content, "utf8");
   }
+  const created = st === null;
+  const post = await stat(abs).catch(() => null);
+  if (post !== null) recordRead(abs, post);
+  // A file the client just created must be undoable: mark it as new so that
+  // /undo deletes it.
+  if (created) {
+    await markWrite(baseDir, abs, false, post?.mtimeMs ?? 0, post?.size ?? 0);
+  }
   return {
     path: rel,
     bytes: Buffer.byteLength(content, "utf8"),
-    created: st === null,
+    created,
     appended: append,
   };
 }
@@ -485,6 +627,7 @@ export async function downloadFileInBase(
     throw new Error(rel + " is a directory");
   }
   await resolveExistingInBase(baseDir, abs);
+  denyProtectedWrite(rel);
   const realParent = await resolveExistingInBase(baseDir, dirname(abs));
   await mkdir(realParent, { recursive: true });
 
@@ -582,6 +725,8 @@ export async function downloadFileInBase(
     throw fail;
   }
   await rename(tmp, abs);
+  const post = await stat(abs).catch(() => null);
+  if (post !== null) recordRead(abs, post);
   return {
     path: rel,
     bytes: written,
@@ -620,6 +765,9 @@ export async function grepFileInBase(
   });
   if (st.isDirectory()) throw new Error(rel + " is a directory");
   await resolveExistingInBase(baseDir, abs);
+  if (isSecretFileName(rel) && !sensitiveReadsEnabled(baseDir)) {
+    denySecretRead(rel);
+  }
   if (st.size > MAX_GREP_BYTES) {
     throw new Error(rel + " is " + st.size + " bytes (max " + MAX_GREP_BYTES + " for grep_file) — read a byte range instead");
   }
@@ -869,7 +1017,13 @@ export async function listFilesInBase(
 export function fileTools(): OpenAiFunctionTool[] {
   const note =
     "Paths are relative to the launch directory and may not leave it: " +
-    "`..` climbs, absolute paths, and symlink escapes are rejected by the client.";
+    "`..` climbs, absolute paths, and symlink escapes are rejected by the " +
+    "client. Writes to `.git/`, `.slask-state/checkpoint.json`, and " +
+    "`.slask-ralph/` are blocked (client-managed state); `plan.md` stays " +
+    "writable. Files that look like secrets (`.env`, `*.key`, `*.pem`, " +
+    "`id_rsa`, …) are blocked for reading by default — set " +
+    "`.slask/sensitive.enabled` or `SLASK_SENSITIVE_ENABLED=true` to reveal " +
+    "them.";
 
   return [
     {
@@ -1089,8 +1243,13 @@ export function fileSystemBlock(): string {
     "`edit_file`, `write_file`, `download_file`, `list_files`. They are " +
     "sandboxed to the directory you were launched in and its subdirectories; " +
     "any path that would leave it (absolute, `..`, or symlink) is rejected by " +
-    "the client. Each tool's schema lists its parameters, limits, and how to " +
-    "use it: large files go through `read_file` byte ranges, `write_file` with " +
+    "the client. Client-managed state is protected: writes to `.git/`, " +
+    "`.slask-state/checkpoint.json`, and `.slask-ralph/` are blocked, while " +
+    "`plan.md` remains writable. Secret-looking files (`.env`, `*.key`, " +
+    "`*.pem`, `id_rsa`, …) are blocked for reading by default (set " +
+    "`.slask/sensitive.enabled` or `SLASK_SENSITIVE_ENABLED=true` to reveal). " +
+    "Each tool's schema lists its parameters, limits, and how to use it: large " +
+    "files go through `read_file` byte ranges, `write_file` with " +
     "`append: true` per chunk, and `edit_file` for targeted changes."
   );
 }
