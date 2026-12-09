@@ -24,11 +24,13 @@ import {
   editFileInBase,
   fileTools,
   globToRegExp,
+  grepFileInBase,
   listFilesInBase,
   MAX_DOWNLOAD_BYTES,
   resolveExistingInBase,
   resolveInBase,
   readFileInBase,
+  resetFileState,
   writeFileInBase,
 } from "../files.js";
 
@@ -811,6 +813,123 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   });
 
   console.log("PASS test13 — download_file (happy path, redirect, refusals, size caps)");
+}
+
+// ---------------------------------------------------------------------------
+// 14. write protection: `.git/`, `.slask-state/checkpoint.json` and
+//     `.slask-ralph/` are blocked; `.slask-state/plan.md` stays writable ----
+// ---------------------------------------------------------------------------
+{
+  // Seed the protected paths via raw fs (the sandbox itself would refuse to
+  // write them, so the harness must seed them out of band).
+  await mkdir(join(root, ".git"), { recursive: true });
+  await writeFile(join(root, ".git", "config"), "user = test\n", "utf8");
+  await mkdir(join(root, ".slask-state"), { recursive: true });
+  await writeFile(join(root, ".slask-state", "checkpoint.json"), "{}\n", "utf8");
+  await mkdir(join(root, ".slask-ralph"), { recursive: true });
+  await writeFile(join(root, ".slask-ralph", "run-state.json"), "{}\n", "utf8");
+
+  const mGit = await thrown(() => writeFileInBase(root, ".git/config", "x"));
+  assert(mGit.includes("is blocked") && mGit.includes("git metadata"), mGit);
+
+  const mCheck = await thrown(() => writeFileInBase(root, ".slask-state/checkpoint.json", "x"));
+  assert(mCheck.includes("is blocked") && mCheck.includes("transcript checkpoint"), mCheck);
+
+  const mRalph = await thrown(() => writeFileInBase(root, ".slask-ralph/run-state.json", "x"));
+  assert(mRalph.includes("is blocked") && mRalph.includes("Ralph run state"), mRalph);
+
+  // edit_file on a pre-seeded protected path is blocked the same way.
+  const mEditGit = await thrown(() => editFileInBase(root, ".git/config", "user", "nope", false));
+  assert(mEditGit.includes("is blocked") && mEditGit.includes("git metadata"), mEditGit);
+
+  // plan.md stays writable (the model manages its own plan; only client-owned
+  // state is protected).
+  const p = await writeFileInBase(root, ".slask-state/plan.md", "# plan\n");
+  assert(p.created === true, String(p.created));
+  assert(p.path === ".slask-state/plan.md", p.path);
+  assert((await disk(join(root, ".slask-state", "plan.md"))) === "# plan\n");
+
+  console.log("PASS test14 — write protection: .git/.slask-ralph/checkpoint blocked, plan.md writable");
+}
+
+// ---------------------------------------------------------------------------
+// 15. secret reads: `.env`/`id_rsa`/`*.key` are blocked by default by both
+//     read_file and grep_file; `.slask/sensitive.enabled` or
+//     SLASK_SENSITIVE_ENABLED=true reveals them; absent -> blocked again -----
+// ---------------------------------------------------------------------------
+{
+  await writeFile(join(root, ".env"), "SECRET=1\n");
+  await writeFile(join(root, "id_rsa"), "keydata\n");
+  await writeFile(join(root, "app.key"), "keydata\n");
+
+  const mEnv = await thrown(() => readFileInBase(root, ".env"));
+  assert(mEnv.includes("is blocked") && mEnv.includes("secret file"), mEnv);
+  assert(mEnv.includes(".slask/sensitive.enabled"), "hints file opt-in: " + mEnv);
+
+  const mId = await thrown(() => readFileInBase(root, "id_rsa"));
+  assert(mId.includes("is blocked") && mId.includes("secret file"), mId);
+
+  const mKey = await thrown(() => readFileInBase(root, "app.key"));
+  assert(mKey.includes("is blocked") && mKey.includes("secret file"), mKey);
+
+  // grep_file is protected on the same rule.
+  const mGrep = await thrown(() => grepFileInBase(root, ".env", "SECRET"));
+  assert(mGrep.includes("is blocked") && mGrep.includes("secret file"), mGrep);
+
+  // Opt-in via the workspace file -> secrets readable.
+  await mkdir(join(root, ".slask"), { recursive: true });
+  await writeFile(join(root, ".slask", "sensitive.enabled"), "true\n");
+  assert((await readFileInBase(root, ".env")).content.includes("SECRET"), "file opt-in");
+  assert((await grepFileInBase(root, ".env", "SECRET")).includes("SECRET"), "grep after file opt-in");
+
+  // Opt-in via the env var (file removed) -> secrets readable.
+  await rm(join(root, ".slask", "sensitive.enabled"));
+  const envBefore = process.env.SLASK_SENSITIVE_ENABLED;
+  process.env.SLASK_SENSITIVE_ENABLED = "true";
+  try {
+    assert((await readFileInBase(root, ".env")).content.includes("SECRET"), "env opt-in");
+  } finally {
+    process.env.SLASK_SENSITIVE_ENABLED = envBefore;
+  }
+
+  // Back to default (no file, env cleared) -> blocked again.
+  assert((await thrown(() => readFileInBase(root, ".env"))).includes("secret file"), "blocked again");
+
+  console.log("PASS test15 — secret reads blocked by default; opt-in via file or env var");
+}
+
+// ---------------------------------------------------------------------------
+// 16. stale-write conflict: writing/editing a file that changed on disk since
+//     the last read is refused; re-reading clears the baseline; brand-new
+//     files (never read) and unchanged writes always succeed -----------------
+// ---------------------------------------------------------------------------
+{
+  resetFileState(); // fresh baseline: no read history in this session yet
+  const f = "stal.txt";
+  await writeFile(join(root, f), "abc", "utf8"); // 3 bytes
+  assert((await readFileInBase(root, f)).content === "abc", "baseline read");
+
+  // External modification (raw fs): size and mtime both change.
+  await writeFile(join(root, f), "abcde", "utf8"); // 5 bytes
+
+  const mWrite = await thrown(() => writeFileInBase(root, f, "x"));
+  assert(/changed after you last read it/.test(mWrite), mWrite);
+  const mEdit = await thrown(() => editFileInBase(root, f, "abc", "xyz", false));
+  assert(/changed after you last read it/.test(mEdit), mEdit);
+
+  // Re-read resets the baseline; writing the same bytes is now allowed.
+  assert((await readFileInBase(root, f)).content === "abcde", "re-read");
+  const w = await writeFileInBase(root, f, "abcde");
+  assert(w.created === false, String(w.created));
+  assert(w.bytes === 5, String(w.bytes));
+  assert((await disk(join(root, f))) === "abcde", "content after unchanged overwrite");
+
+  // A file the model never read has no baseline -> writable.
+  const nw = await writeFileInBase(root, "stal-new.txt", "hi\n");
+  assert(nw.created === true, String(nw.created));
+  assert(nw.bytes === 3, String(nw.bytes));
+
+  console.log("PASS test16 — stale-write conflict (external mod blocks; re-read clears; new file OK)");
 }
 
 await rm(root, { recursive: true, force: true });

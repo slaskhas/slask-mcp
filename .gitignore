@@ -15,6 +15,8 @@ client/bedrock-eval/
 .slask-schedule.json
 # Session state (last /model and /verbose; any workspace dir).
 .slask-state.json
+# Runtime recovery checkpoint + model work-log (any workspace dir).
+.slask-state/
 node_modules/
 .env
 
