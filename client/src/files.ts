@@ -20,6 +20,7 @@
 import { existsSync } from "node:fs";
 import {
   mkdir,
+  lstat,
   open,
   readFile,
   readdir,
@@ -41,8 +42,10 @@ import { markRead, markWrite } from "./snapshot.js";
 export const FILE_TOOL_NAMES: string[] = [
   "read_file",
   "grep_file",
+  "search_code",
   "edit_file",
   "write_file",
+  "patch_files",
   "download_file",
   "list_files",
 ];
@@ -89,6 +92,41 @@ const DEFAULT_LIST_COUNT = 100;
  * byte cap and `grep_file`'s match cap).
  */
 const MAX_LIST_COUNT = 1000;
+
+/**
+ * Cap on `search_code`'s per-read byte budget so one scan can't pull a
+ * megabytes-in file into memory; per-file reads are capped independently.
+ */
+const MAX_SEARCH_FILE_BYTES = 1_048_576; // 1 MiB
+
+/** Default `max_matches` for `search_code`. */
+const DEFAULT_SEARCH_MATCHES = 30;
+
+/** Hard cap on `search_code` matches (silent clamp, same house style). */
+const MAX_SEARCH_MATCHES = 200;
+
+/** Chars kept per output line by `search_code` (longer lines clipped). */
+const MAX_SEARCH_LINE = 300;
+
+/**
+ * Max bytes read when `read_file` is used in line mode. Line ranges need the
+ * file split into lines, which requires loading it; this cap bounds the
+ * worst case (a "large file" read) without a streaming line parser.
+ */
+const MAX_LINE_READ_BYTES = 2_097_152; // 2 MiB
+
+/**
+ * Directories always skipped by `search_code`, even without a `.gitignore`
+ * (the two universal ones plus the client's own runtime dirs). A repo's
+ * `.gitignore` is honored on top of this set.
+ */
+const DEFAULT_IGNORED_DIRS: string[] = [
+  ".git",
+  "node_modules",
+  "dist",
+  ".slask-state",
+  ".slask-ralph",
+];
 
 /** Plain text = no NUL bytes (same heuristic as skills.ts `isText`). */
 function isText(buf: Buffer): boolean {
@@ -289,6 +327,31 @@ function parseBytes(value: unknown): number {
   return n;
 }
 
+/** 1-based line number from `value`; `undefined`/`null`/`0` read as "not set". */
+function toPositiveInt(value: unknown, label: string): number | null {
+  if (value === undefined || value === null || value === 0) {
+    return null;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1 || !Number.isInteger(n)) {
+    throw new Error(
+      label + " must be a positive integer line number (got " + JSON.stringify(value) + ")",
+    );
+  }
+  return n;
+}
+
+/**
+ * Parse `value` to an integer (falling back to `fallback` when it isn't a
+ * finite integer), then clamp to `[min, max]`. Silent, house-style.
+ */
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && Number.isInteger(n)
+    ? Math.min(max, Math.max(min, n))
+    : fallback;
+}
+
 export interface FileReadResult {
   path: string;
   content: string;
@@ -296,6 +359,189 @@ export interface FileReadResult {
   start: number;
   returnedBytes: number;
   truncated: boolean;
+  /** Present only in line mode (start_line/end_line were given). */
+  lineStart?: number;
+  lineEnd?: number;
+  totalLines?: number;
+}
+
+/** Read up to `len` bytes from absolute byte `start` via pread (cursor-safe). */
+async function readRange(
+  fd: import("node:fs/promises").FileHandle,
+  start: number,
+  len: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let pos = start;
+  const end = start + len;
+  while (pos < end) {
+    let buf = Buffer.alloc(end - pos);
+    const r = await fd.read(buf, { position: pos });
+    if (r.bytesRead === 0) break;
+    if (r.bytesRead < buf.length) buf = buf.subarray(0, r.bytesRead);
+    chunks.push(buf);
+    pos += r.bytesRead;
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Split text into logical lines: a trailing final newline does not create a
+ * phantom extra line ("a\n" → ["a"], "" → []).
+ */
+function splitLines(text: string): string[] {
+  if (text === "") {
+    return [];
+  }
+  const parts = text.split("\n");
+  if (parts[parts.length - 1] === "") {
+    parts.pop();
+  }
+  return parts;
+}
+
+/**
+ * Atomically write `content` to `abs` (temp file in the same dir + rename), so
+ * the original is never left truncated by an interrupted write. Symlink targets
+ * are followed via a direct write (rename would replace the link, not its data).
+ */
+async function atomicWriteInDir(abs: string, content: string): Promise<void> {
+  const ls = await lstat(abs).catch(() => null);
+  if (ls !== null && ls.isSymbolicLink()) {
+    await writeFile(abs, content, "utf8");
+    return;
+  }
+  const dir = dirname(abs);
+  const tmp = dir + "/" + "." + randomBytes(8).toString("hex");
+  try {
+    await writeFile(tmp, content, "utf8");
+    await rename(tmp, abs);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/** LCS line-diff of two (already-trimmed) line arrays, `+`/`-`/` ` prefixed. */
+function lcsDiff(a: string[], b: string[]): string[] {
+  const n = a.length, m = b.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () =>
+    new Array<number>(m + 1).fill(0),
+  );
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i][j] =
+        a[i] === b[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out: string[] = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push(" " + a[i]);
+      i += 1; j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push("-" + a[i]);
+      i += 1;
+    } else {
+      out.push("+" + b[j]);
+      j += 1;
+    }
+  }
+  while (i < n) { out.push("-" + a[i]); i += 1; }
+  while (j < m) { out.push("+" + b[j]); j += 1; }
+  return out;
+}
+
+/**
+ * A compact post-edit summary: trim common prefix/suffix, LCS-diff the changed
+ * region (bounded), and count `+`/`-` lines. Returns `text: null` when nothing
+ * changed.
+ */
+function buildDiffSummary(oldText: string, newText: string): {
+  added: number;
+  removed: number;
+  text: string | null;
+} {
+  const oldL = splitLines(oldText);
+  const newL = splitLines(newText);
+  let i = 0;
+  const commonMax = Math.min(oldL.length, newL.length);
+  while (i < commonMax && oldL[i] === newL[i]) i += 1;
+  let j = oldL.length - 1, k = newL.length - 1;
+  while (j >= i && k >= i && oldL[j] === newL[k]) { j -= 1; k -= 1; }
+  const oldMid = oldL.slice(i, j + 1);
+  const newMid = newL.slice(i, k + 1);
+  if (oldMid.length === 0) {
+    return { added: 0, removed: 0, text: null };
+  }
+  const MAX_MID = 400; // bound the LCS work on a huge changed region
+  if (oldMid.length > MAX_MID || newMid.length > MAX_MID) {
+    return {
+      added: Math.max(oldMid.length, newMid.length),
+      removed: Math.max(oldMid.length, newMid.length),
+      text: "[changed region too large to show: " +
+        Math.max(oldMid.length, newMid.length) +
+        " line(s)]",
+    };
+  }
+  const diff = lcsDiff(oldMid, newMid);
+  let added = 0, removed = 0;
+  for (const line of diff) {
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) removed += 1;
+  }
+  const ctxBefore = Math.min(2, i);
+  const newSuffixStart = k + 1;
+  const ctxAfter = Math.min(2, newL.length - newSuffixStart);
+  const out: string[] = [];
+  for (let t = ctxBefore - 1; t >= 0; t -= 1) {
+    out.push(" " + clipLine(oldL[i - 1 - t]));
+  }
+  const DISPLAY = 28;
+  for (const line of diff.slice(0, DISPLAY)) {
+    out.push(
+      line.startsWith(" ")
+        ? " " + clipLine(line.slice(1))
+        : clipLine(line),
+    );
+  }
+  if (diff.length > DISPLAY) {
+    const extra = diff.length - DISPLAY;
+    out.push("… " + extra + " more diff line(s) omitted");
+  }
+  for (let t = 0; t < ctxAfter; t += 1) {
+    out.push(" " + clipLine(newL[newSuffixStart + t]));
+  }
+  return { added, removed, text: out.join("\n") };
+}
+
+function clipLine(s: string, max = 160): string {
+  return s.length <= max ? s : s.slice(0, max - 1) + "…";
+}
+
+/** 1-based line numbers of each non-overlapping occurrence of `search` in `text`. */
+function findMatchLines(text: string, search: string): number[] {
+  const offsets: number[] = [0];
+  let sum = 0;
+  for (const line of splitLines(text)) {
+    sum += line.length + 1;
+    offsets.push(sum);
+  }
+  const out: number[] = [];
+  let pos = text.indexOf(search);
+  while (pos !== -1) {
+    let lo = 0, hi = offsets.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] <= pos) lo = mid + 1; else hi = mid;
+    }
+    out.push(lo);
+    pos = text.indexOf(search, pos + search.length);
+  }
+  return out;
 }
 
 /**
@@ -305,14 +551,20 @@ export interface FileReadResult {
  * read in bounded pages.
  *
  * `rawOffset` (0-based byte offset, default 0) and `rawBytes` (byte count, default
- * `MAX_READ_BYTES`) select the range; the returned bytes are always capped at
+ * `MAX_READ_BYTES`) select a byte range; the returned bytes are always capped at
  * `MAX_READ_BYTES`.
+ *
+ * Line mode: pass `rawStartLine`/`rawEndLine` (1-based; either may be omitted to
+ * anchor at 1 / the last line). The whole file up to `MAX_LINE_READ_BYTES` is
+ * read and the requested range returned with `lineStart`/`lineEnd`/`totalLines`.
  */
 export async function readFileInBase(
   baseDir: string,
   rawPath: unknown,
   rawOffset?: unknown,
   rawBytes?: unknown,
+  rawStartLine?: unknown,
+  rawEndLine?: unknown,
 ): Promise<FileReadResult> {
   const abs = resolveInBase(baseDir, rawPath);
   const rel = relOf(baseDir, abs);
@@ -328,6 +580,57 @@ export async function readFileInBase(
   }
 
   const size = st.size;
+
+  // Line mode: read up to MAX_LINE_READ_BYTES and return a 1-based line range.
+  const startLine = toPositiveInt(rawStartLine, "start_line");
+  const endLine = toPositiveInt(rawEndLine, "end_line");
+  const lineMode = startLine !== null || endLine !== null;
+  if (lineMode) {
+    const s = startLine ?? 1;
+    const e = endLine ?? 0; // 0 → last line
+    const cap = Math.min(size, MAX_LINE_READ_BYTES);
+    const fd = await open(abs, "r");
+    try {
+      const buf = await readRange(fd, 0, cap);
+      if (buf.length > 0 && !isText(buf)) {
+        throw new Error(rel + " is not a plain text file (binary content)");
+      }
+      recordRead(abs, st);
+      const allLines = splitLines(buf.toString("utf8"));
+      const totalLines = allLines.length;
+      if (totalLines === 0) {
+        return {
+          path: rel,
+          content: "",
+          totalBytes: size,
+          start: 0,
+          returnedBytes: 0,
+          truncated: false,
+          lineStart: 1,
+          lineEnd: 0,
+          totalLines: 0,
+        };
+      }
+      const lo = Math.max(Math.min(s, totalLines), 1);
+      const hi = Math.max(Math.min(e === 0 ? totalLines : e, totalLines), 1);
+      const shown = hi >= lo ? allLines.slice(lo - 1, hi) : [];
+      const content = shown.join("\n");
+      return {
+        path: rel,
+        content,
+        totalBytes: size,
+        start: 0,
+        returnedBytes: content.length,
+        truncated: size > cap,
+        lineStart: shown.length ? lo : 1,
+        lineEnd: shown.length ? hi : 0,
+        totalLines,
+      };
+    } finally {
+      await fd.close();
+    }
+  }
+
   const offset = parseOffset(rawOffset);
   const bytes = parseBytes(rawBytes);
 
@@ -383,6 +686,9 @@ export async function readFileInBase(
 export interface FileEditResult {
   path: string;
   matched: number;
+  added: number;
+  removed: number;
+  diff?: string;
 }
 
 /**
@@ -425,21 +731,40 @@ export async function editFileInBase(
   await markRead(baseDir, abs, content, st);
   const matches = content.split(search).length - 1;
   if (matches === 0) {
-    throw new Error("no match for the search string in " + rel);
+    throw new Error(
+      "no match for the search string in " + rel +
+        " — re-read it and check the exact text (whitespace/line endings included)",
+    );
   }
   if (matches > 1 && !Boolean(rawReplaceAll)) {
+    const lines = findMatchLines(content, search);
     throw new Error(
-      "the search string matches " + matches + " times in " + rel +
-        " — make the search more specific, or pass replaceAll: true to change every occurrence",
+      "the search string matches " +
+        matches +
+        " times in " +
+        rel +
+        " (line" +
+        (matches === 1 ? "" : "s") +
+        ": " +
+        lines.slice(0, 5).join(", ") +
+        (lines.length > 5 ? ", …" : "") +
+        ") — make the search more specific, or pass replaceAll: true to change every occurrence",
     );
   }
   const next = Boolean(rawReplaceAll)
     ? content.split(search).join(replace)
     : content.replace(search, replace);
-  await writeFile(abs, next, "utf8");
+  await atomicWriteInDir(abs, next);
   const post = await stat(abs).catch(() => null);
   if (post !== null) recordRead(abs, post);
-  return { path: rel, matched: matches };
+  const d = buildDiffSummary(content, next);
+  return {
+    path: rel,
+    matched: matches,
+    added: d.added,
+    removed: d.removed,
+    diff: d.text ?? undefined,
+  };
 }
 
 export interface FileWriteResult {
@@ -447,6 +772,9 @@ export interface FileWriteResult {
   bytes: number;
   created: boolean;
   appended: boolean;
+  added: number;
+  removed: number;
+  diff?: string;
 }
 
 /**
@@ -487,25 +815,26 @@ export async function writeFileInBase(
   // are caught by the realpath check below.
   await resolveExistingInBase(baseDir, abs);
   denyProtectedWrite(rel);
-  // Overwrite (append=false) of a file that already exists: refuse it if the
-  // file changed since the model's last read_file, and capture its current
-  // bytes as the pre-write content for the undo snapshot (markRead skips if
-  // already present, so only the first/original content is kept).
-  if (!append && st !== null) {
-    checkStaleBeforeWrite(abs, st, rel);
-    const prev = await readFile(abs, "utf8").catch(() => {
-      throw new Error("could not read " + rel + " before overwriting it");
+  // For an existing file, capture its current bytes as the pre-write content
+  // (the undo-snapshot "original" — markRead skips if already present, so the
+  // first/original content is kept). Refuse an overwrite that would clobber a
+  // file changed since the model's last read_file.
+  let prev: string | null = null;
+  if (st !== null) {
+    if (!append) checkStaleBeforeWrite(abs, st, rel);
+    prev = await readFile(abs, "utf8").catch(() => {
+      throw new Error("could not read " + rel + " before writing it");
     });
     await markRead(baseDir, abs, prev, st);
   }
   const realParent = await resolveExistingInBase(baseDir, dirname(abs));
   await mkdir(realParent, { recursive: true });
+  const created = st === null;
   if (append) {
     await appendFile(abs, content, "utf8");
   } else {
-    await writeFile(abs, content, "utf8");
+    await atomicWriteInDir(abs, content);
   }
-  const created = st === null;
   const post = await stat(abs).catch(() => null);
   if (post !== null) recordRead(abs, post);
   // A file the client just created must be undoable: mark it as new so that
@@ -513,11 +842,16 @@ export async function writeFileInBase(
   if (created) {
     await markWrite(baseDir, abs, false, post?.mtimeMs ?? 0, post?.size ?? 0);
   }
+  const next = append ? (prev ?? "") + content : content;
+  const d = prev !== null ? buildDiffSummary(prev, next) : { added: 0, removed: 0, text: null };
   return {
     path: rel,
     bytes: Buffer.byteLength(content, "utf8"),
     created,
     appended: append,
+    added: d.added,
+    removed: d.removed,
+    diff: d.text ?? undefined,
   };
 }
 
@@ -807,11 +1141,440 @@ export async function grepFileInBase(
 }
 
 /**
- * Convert a relative-path glob to a fully-anchored `RegExp`.
- *
- * Semantics (also documented in the `list_files` tool description):
- *   - `*`  matches any run of characters *not* including `/` (dotfiles
- *     match: `*` lists `.env`);
+ * A parsed `.gitignore` line.
+ */
+type GitignoreRule = {
+  /** `^...$`-anchored regex for the pattern. */
+  re: RegExp;
+  /** `!` prefix — un-ignores (checked against all rules, last match wins). */
+  negated: boolean;
+  /** Contains a `/` → must match the path (rel to the ignore-file dir),
+   *   not just the file name. */
+  anchored: boolean;
+  /** Trailing `/` in the source → directories only. */
+  dirOnly: boolean;
+};
+
+function relWithin(prefix: string, rel: string): string {
+  if (prefix === "") return rel;
+  if (rel === prefix) return ".";
+  if (rel.startsWith(prefix + "/")) return rel.slice(prefix.length + 1);
+  return "";
+}
+
+function gitignoreToRegexp(pattern: string): RegExp {
+  let out = "";
+  let i = 0;
+  while (i < pattern.length) {
+    const c = pattern[i];
+    if (c === "*" && pattern[i + 1] === "*") {
+      // `**` — crosses `/` (matches any run of characters, possibly empty).
+      out += ".*";
+      i += 2;
+      if (i < pattern.length && pattern[i] === "/") i += 1;
+    } else if (c === "*") {
+      out += "[^/]*";
+      i += 1;
+    } else if (c === "?") {
+      out += "[^/]";
+      i += 1;
+    } else if (c === "[") {
+      const end = pattern.indexOf("]", i + 1);
+      if (end === -1) {
+        out += "\\[";
+        i += 1;
+      } else {
+        out += "[" + pattern.slice(i + 1, end) + "]";
+        i = end + 1;
+      }
+    } else {
+      out += c.replace(/[\\^$.|+?(){}[\]-]/g, "\\$&");
+      i += 1;
+    }
+  }
+  return new RegExp("^" + out + "$");
+}
+
+function parseGitignoreRules(content: string): GitignoreRule[] {
+  const rules: GitignoreRule[] = [];
+  for (const raw of content.split(/\r?\n/)) {
+    let line = raw.trimEnd();
+    if (line === "" || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    if (negated) line = line.slice(1);
+    let dirOnly = line.endsWith("/");
+    if (dirOnly) line = line.slice(0, -1);
+    if (line === "" || line.startsWith("/")) line = line.slice(1);
+    if (line === "") continue;
+    // A leading `/` and any internal `/` both anchor the pattern to the dir.
+    rules.push({ re: gitignoreToRegexp(line), negated, anchored: line.includes("/"), dirOnly });
+  }
+  return rules;
+}
+
+/**
+ * Is this entry (`rel`, base-relative; `isDir`) ignored, given a stack of
+ * per-dir rule lists, base→deepest? Git semantics: the *last* matching rule
+ * across the stack wins (deepest `.gitignore` prevails).
+ */
+function isEntryIgnored(
+  entryRel: string,
+  isDir: boolean,
+  stack: { rel: string; rules: GitignoreRule[] }[],
+): boolean {
+  let lastNegated = false;
+  let lastMatched = false;
+  for (const s of stack) {
+    const rel = relWithin(s.rel, entryRel);
+    for (const rule of s.rules) {
+      if (rule.dirOnly && !isDir) continue;
+      if (rule.anchored) {
+        if (rule.re.test(rel)) {
+          lastMatched = true;
+          lastNegated = rule.negated;
+        }
+      } else {
+        const baseName = rel.split("/").pop() ?? "";
+        if (baseName !== "" && rule.re.test(baseName)) {
+          lastMatched = true;
+          lastNegated = rule.negated;
+        }
+      }
+    }
+  }
+  return lastMatched && !lastNegated;
+}
+
+/**
+ * Format the matching lines of `lines` (regex `re`) with up to `context` lines
+ * before/after each hit, clipped to `maxLine`, limited to `budget` shown hits.
+ * `matches` is the file's *true* total; `shown` is how many were formatted.
+ */
+function grepMatchedLines(
+  re: RegExp,
+  lines: string[],
+  context: number,
+  maxLine: number,
+  budget: number,
+): { text: string[]; matches: number; shown: number } {
+  const clip = (l: string): string => (l.length > maxLine ? l.slice(0, maxLine) + "…" : l);
+  const text: string[] = [];
+  let matches = 0;
+  let shown = 0;
+  let lastShown = -1;
+  // Count the file's true match total even after the format budget is spent,
+  // so the reported head is accurate when output is truncated.
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!re.test(lines[i])) continue;
+    matches += 1;
+    if (shown >= budget) continue;
+    const from = Math.max(lastShown + 1, i - context);
+    if (lastShown >= 0 && from > lastShown + 1) text.push("--");
+    const to = Math.min(lines.length - 1, i + context);
+    for (let j = from; j <= to && shown < budget; j += 1) {
+      text.push("L" + (j + 1) + (j === i ? ": " : "- ") + clip(lines[j]));
+      if (j === i) shown += 1;
+      lastShown = j;
+    }
+  }
+  return { text, matches, shown };
+}
+
+/**
+ * Recursive `search_code`: regex-search many files under `dir` (base-relative),
+ * honoring `.gitignore` + `DEFAULT_IGNORED_DIRS`, with include/exclude globs.
+ */
+export async function searchCodeInBase(
+  baseDir: string,
+  rawArgs: Record<string, unknown>,
+): Promise<string> {
+  const args = rawArgs;
+  const patternSrc = String(args.pattern ?? "").trim();
+  if (patternSrc === "") throw new Error("pattern must not be empty");
+  const ignoreCase = args.ignore_case === undefined ? true : Boolean(args.ignore_case);
+  let re: RegExp;
+  try {
+    re = new RegExp(patternSrc, ignoreCase ? "i" : "");
+  } catch {
+    re = new RegExp(
+      patternSrc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+      ignoreCase ? "i" : "",
+    );
+  }
+
+  const dirRel = String(args.dir ?? "").trim();
+  const dirAbs = resolveInBase(baseDir, dirRel === "" ? "." : dirRel);
+  await resolveExistingInBase(baseDir, dirAbs);
+
+  const context = clampInt(args.context, 0, 3, 0);
+  const maxMatches = clampInt(args.max_matches, 1, MAX_SEARCH_MATCHES, DEFAULT_SEARCH_MATCHES);
+  const maxLine = clampInt(args.max_line, 1, 1000, MAX_SEARCH_LINE);
+
+  const includeGlob = String(args.include ?? "").trim();
+  const excludeGlobsRaw = Array.isArray(args.exclude)
+    ? (args.exclude as unknown[]).map(String).filter(Boolean)
+    : String(args.exclude ?? "").split(",").filter(Boolean);
+  const includeRe = includeGlob === "" ? null : globToRegExp(includeGlob);
+  const excludeRes = excludeGlobsRaw.map((g) => globToRegExp(g));
+
+  let baseRules: GitignoreRule[];
+  try {
+    baseRules = parseGitignoreRules(await readFile(join(baseDir, ".gitignore"), "utf8"));
+  } catch {
+    baseRules = [];
+  }
+
+  const realRoot = await resolveExistingInBase(baseDir, dirAbs);
+  const entered = new Set<string>([realRoot]);
+  let totalMatches = 0;
+  let filesWithMatches = 0;
+  let shownMatches = 0;
+  let aborted = false;
+  const out: string[] = [];
+
+  async function walk(
+    dirAbs2: string,
+    dirRel2: string,
+    stack: { rel: string; rules: GitignoreRule[] }[],
+  ): Promise<void> {
+    if (aborted) return;
+    let localRules: GitignoreRule[];
+    try {
+      localRules = parseGitignoreRules(await readFile(join(dirAbs2, ".gitignore"), "utf8"));
+    } catch {
+      localRules = [];
+    }
+    const newStack = [...stack, { rel: dirRel2, rules: localRules }];
+
+    let entries;
+    try {
+      entries = await readdir(dirAbs2, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    for (const e of entries) {
+      if (aborted) return;
+      const name = e.name;
+      const entryRel = dirRel2 === "" ? name : dirRel2 + "/" + name;
+      const entryBaseRel =
+        dirRel === "" ? entryRel : dirRel + "/" + entryRel;
+      const childAbs = join(dirAbs2, name);
+      let isDir = e.isDirectory();
+      if (!isDir && e.isSymbolicLink()) {
+        const cst = await stat(childAbs).catch(() => null);
+        isDir = cst !== null && cst.isDirectory();
+      }
+      // Always skip the universal runtime dirs, plus whatever .gitignore says.
+      if (isDir && DEFAULT_IGNORED_DIRS.includes(name)) continue;
+      if (isEntryIgnored(entryRel, isDir, newStack)) continue;
+      if (!isDir && includeRe !== null && !includeRe.test(entryRel)) continue;
+      if (!isDir && excludeRes.some((r) => r.test(entryRel))) continue;
+      // Secrets: skip (never search/read by default), not an error.
+      if (!isDir && isSecretFileName(entryRel) && !sensitiveReadsEnabled(baseDir)) continue;
+
+      if (isDir) {
+        try {
+          const real = await resolveExistingInBase(baseDir, childAbs);
+          if (entered.has(real)) continue;
+          entered.add(real);
+          await walk(childAbs, entryRel, newStack);
+        } catch {
+          /* symlink outside the base: skip */
+        }
+      } else {
+        try {
+          const buf = await readFile(childAbs);
+          if (buf.length > MAX_SEARCH_FILE_BYTES) continue;
+          if (!isText(buf)) continue;
+          const budget = maxMatches - shownMatches;
+          const res = grepMatchedLines(re, buf.toString("utf8").split(/\r?\n/), context, maxLine, budget);
+          if (res.matches === 0) continue;
+          totalMatches += res.matches;
+          filesWithMatches += 1;
+          out.push(
+            entryBaseRel + ": " + res.matches + " match" + (res.matches === 1 ? "" : "s"),
+          );
+          if (res.text.length > 0) out.push(...res.text);
+          shownMatches += res.shown;
+          if (shownMatches >= maxMatches) {
+            aborted = true;
+            return;
+          }
+        } catch {
+          /* unreadable: skip */
+        }
+      }
+    }
+  }
+
+  await walk(dirAbs, "", [{ rel: "", rules: baseRules }]);
+
+  let head =
+    "search_code: " + patternSrc + " — " +
+    totalMatches +
+    (totalMatches === 1 ? " match" : " matches") +
+    " across " +
+    filesWithMatches +
+    " file(s)";
+  if (aborted) {
+    head += " (showing the first " + maxMatches + "; refine the pattern or raise max_matches)";
+  }
+  return out.length === 0 ? head : head + "\n" + out.join("\n");
+}
+
+/**
+ * Multi-file patch. Each entry is `{path, content}` (full rewrite) or
+ * `{path, search, replace, replaceAll?}` (search-and-replace). The whole
+ * patch is validated before anything is written: every target is sandbox-checked,
+ * protected-state-denied, and stale-checked; only if ALL entries validate are
+ * the writes applied. Per-file results (added/removed + a small diff) are
+ * reported, so a single bad entry leaves no files changed.
+ */
+export async function patchFilesInBase(
+  baseDir: string,
+  rawArgs: Record<string, unknown>,
+): Promise<string> {
+  const files = rawArgs.files;
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error(
+      "`files` must be a non-empty array of objects, each either " +
+        "`{path, content}` (full rewrite) or " +
+        "`{path, search, replace, replaceAll?}` (search-and-replace)",
+    );
+  }
+
+  type Entry = {
+    path: string;
+    abs: string;
+    kind: "write" | "edit";
+    prev: string | null;
+    st: { mtimeMs: number; size: number } | null;
+    created: boolean;
+    search?: string;
+    replace?: string;
+    replaceAll?: boolean;
+    next: string;
+  };
+  const preps: Entry[] = [];
+
+  for (const f of files) {
+    if (f === null || typeof f !== "object") {
+      throw new Error("each patch entry must be an object");
+    }
+    const e = f as Record<string, unknown>;
+    const rawPath = e.path;
+    if (typeof rawPath !== "string" || rawPath.trim() === "") {
+      throw new Error("each patch entry needs a non-empty `path`");
+    }
+    const abs = resolveInBase(baseDir, rawPath);
+    const rel = relOf(baseDir, abs);
+    const st = await stat(abs).catch(() => null);
+    await resolveExistingInBase(baseDir, abs);
+    denyProtectedWrite(rel);
+    if (st !== null && st.isDirectory()) throw new Error(rel + " is a directory");
+
+    const content = e.content;
+    const search = e.search;
+    let entry: Entry;
+
+    if (content !== undefined) {
+      if (typeof content !== "string") {
+        throw new Error(rel + ": `content` must be a string");
+      }
+      const prev = st !== null
+        ? await readFile(abs, "utf8").catch(() => {
+            throw new Error("could not read " + rel + " before rewriting it");
+          })
+        : null;
+      if (st !== null) checkStaleBeforeWrite(abs, st, rel);
+      entry = { path: rel, abs, kind: "write", prev, st, created: st === null, next: content };
+    } else if (search !== undefined) {
+      if (typeof search !== "string" || search === "") {
+        throw new Error(rel + ": `search` must be a non-empty string");
+      }
+      if (typeof e.replace !== "string") {
+        throw new Error(rel + ": `replace` must be a string");
+      }
+      if (st === null) {
+        throw new Error(
+          rel +
+            ": `search` needs an existing file to match in — use `content` to create a new file",
+        );
+      }
+      const replace = e.replace;
+      const replaceAll = Boolean(e.replaceAll);
+      const prev = await readFile(abs, "utf8").catch(() => {
+        throw new Error("could not read " + rel + " before editing it");
+      });
+      checkStaleBeforeWrite(abs, st, rel);
+      const matches = prev.split(search).length - 1;
+      if (matches === 0) {
+        throw new Error(
+          rel +
+            ": no match for the search string — re-read it and check the exact text (whitespace/line endings included)",
+        );
+      }
+      if (matches > 1 && !replaceAll) {
+        const lines = findMatchLines(prev, search);
+        throw new Error(
+          rel +
+            ": the search string matches " +
+            matches +
+            " times (lines " +
+            lines.slice(0, 5).join(", ") +
+            (lines.length > 5 ? ", …" : "") +
+            ") — pass replaceAll: true or make the search more specific",
+        );
+      }
+      const next = replaceAll ? prev.split(search).join(replace) : prev.replace(search, replace);
+      entry = { path: rel, abs, kind: "edit", prev, st, created: false, search, replace, replaceAll, next };
+    } else {
+      throw new Error(
+        "each patch entry needs `content` (full rewrite) or `search` (search-and-replace)",
+      );
+    }
+    preps.push(entry);
+  }
+
+  // All validated — now apply (each write atomic via temp+rename).
+  const perFile: string[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const p of preps) {
+    const d = buildDiffSummary(p.prev ?? "", p.next);
+    if (!p.created) {
+      if (p.st !== null) {
+        await markRead(baseDir, p.abs, p.prev ?? "", p.st);
+      }
+    }
+    await atomicWriteInDir(p.abs, p.next);
+    const post = await stat(p.abs).catch(() => null);
+    if (post !== null) recordRead(p.abs, post);
+    if (p.created) {
+      await markWrite(baseDir, p.abs, false, post?.mtimeMs ?? 0, post?.size ?? 0);
+    }
+    totalAdded += d.added;
+    totalRemoved += d.removed;
+    const tag = p.created ? "new" : (p.kind === "edit" ? "edit" : "write");
+    perFile.push(tag + " " + p.path + " (" + d.added + "+/-" + d.removed + ")");
+    if (d.text !== null) {
+      for (const line of d.text.split("\n")) perFile.push("  " + line);
+    }
+  }
+
+  const out: string[] = [
+    "patch_files: applied " + preps.length + " file(s), " + totalAdded + " line(s) added, " + totalRemoved + " removed:",
+  ];
+  out.push(...perFile);
+  return out.join("\n");
+}
+
+/**
+ * Convert a path glob to an anchored `^...$` regex.
+ *   - `*`  any run of characters other than `/`;
  *   - `**` crosses subdirectories — a lone `**` matches everything;
  *     a `**` followed by `/` and a name matches that name at any depth,
  *     including the top level;
@@ -1032,10 +1795,13 @@ export function fileTools(): OpenAiFunctionTool[] {
         name: "read_file",
         description:
           "Read a plain-text file under the launch directory and return its " +
-          "content plus the byte range that was returned. Use `offset` (0-based " +
-          "byte start) and `bytes` (byte count) to read an arbitrary byte range of " +
-          "a large file and paginate: each read is capped at 65536 bytes and the " +
-          "result reports the `next offset` to continue from. " +
+          "content plus the range that was returned. Byte mode: use `offset` " +
+          "(0-based byte start) and `bytes` (byte count) to read an arbitrary " +
+          "byte range of a large file and paginate — each read is capped at 65536 " +
+          "bytes and the result reports the `next offset` to continue from. " +
+          "Line mode: use `start_line`/`end_line` (1-based, inclusive) to read a " +
+          "span of lines by number instead; byte mode is default. When either " +
+          "line arg is set the byte args are ignored. " +
           note +
           " Binary content (NUL bytes in the returned range) is rejected. Byte " +
           "reads are byte-oriented: a boundary that splits a multi-byte UTF-8 " +
@@ -1056,6 +1822,18 @@ export function fileTools(): OpenAiFunctionTool[] {
               type: "integer",
               description:
                 "number of bytes to read from `offset` (default: 65536, the per-read cap)",
+            },
+            start_line: {
+              type: "integer",
+              description:
+                "1-based first line to include (line mode; default: 1 when a line " +
+                "arg is given)",
+            },
+            end_line: {
+              type: "integer",
+              description:
+                "1-based last line to include, inclusive (line mode; default: whole " +
+                "file when a line arg is given)",
             },
           },
           required: ["path"],
@@ -1083,6 +1861,47 @@ export function fileTools(): OpenAiFunctionTool[] {
             ignore_case: { type: "boolean", description: "case-insensitive match (default true)" },
           },
           required: ["path", "pattern"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "search_code",
+        description:
+          "Recursive regex search across many files under `dir` (base-relative; " +
+          "default the launch directory) and return matching lines with file " +
+          "names and line numbers (`rel/path L12: …`). Honors the repo's `.gitignore` " +
+          "(plus local ones) and always skips universal runtime dirs. `include` is " +
+          "an include glob over each file's relative path; `exclude` is a glob or " +
+          "comma-separated globs to skip files. At most 30 matches are returned by " +
+          "default (hard cap 200), up to 3 context lines around each, long lines " +
+          "clipped to 300 chars. Files over 1 MiB and non-text files are skipped. " +
+          "Secret-looking files are skipped, not searched. " + note,
+        parameters: {
+          type: "object",
+          properties: {
+            pattern: { type: "string", description: "regular expression (or plain text) to search for" },
+            dir: { type: "string", description: "directory to search, relative to the launch directory (`.` = launch directory; default `.`)" },
+            context: { type: "integer", description: "lines of context around each match, 0-3 (default 0)" },
+            max_matches: { type: "integer", description: "max matches to return, 1-200 (default 30)" },
+            max_line: { type: "integer", description: "max characters kept per output line, 1-300 (default 300)" },
+            include: {
+              type: "string",
+              description: "optional glob over each file's relative path to include (`*` never crosses `/`, `**` does); omitted = all",
+            },
+            exclude: {
+              type: "string",
+              description:
+                "optional glob or comma-separated globs over relative path to skip " +
+                "(e.g. 'dist/*,*.lock'); omitted = none",
+            },
+            ignore_case: {
+              type: "boolean",
+              description: "case-insensitive match (default true)",
+            },
+          },
+          required: ["pattern"],
         },
       },
     },
@@ -1150,6 +1969,64 @@ export function fileTools(): OpenAiFunctionTool[] {
             },
           },
           required: ["path", "content"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "patch_files",
+        description:
+          "Apply a multi-file patch atomically as one operation: the whole patch " +
+          "is validated before anything is written (every target is sandbox- " +
+          "checked, protected-state-denied, and stale-checked), so a single " +
+          "bad entry leaves no files changed. Each entry is either `{path, content}` " +
+          "for a full rewrite or `{path, search, replace, replaceAll?}` for a " +
+          "search-and-replace (the search must match exactly once, or pass " +
+          "`replaceAll: true`). Returns a per-file report (added/removed lines and " +
+          "a small diff) and the totals. " + note,
+        parameters: {
+          type: "object",
+          properties: {
+            files: {
+              type: "array",
+              description:
+                "non-empty array of entries; each is an object that is either " +
+                "the full-rewrite form `{path, content}` or the search-and-replace " +
+                "form `{path, search, replace, replaceAll?}`",
+              items: {
+                type: "object",
+                properties: {
+                  path: { type: "string", description: "relative path of the file" },
+                  content: {
+                    type: "string",
+                    description:
+                      "full file content after the rewrite (used for a full rewrite; " +
+                      "omit when using `search`)",
+                  },
+                  search: {
+                    type: "string",
+                    description:
+                      "exact substring to find for a search-and-replace (case- " +
+                      "sensitive); used instead of `content`",
+                  },
+                  replace: {
+                    type: "string",
+                    description:
+                      "replacement text for a search-and-replace (empty string " +
+                      "deletes the match)",
+                  },
+                  replaceAll: {
+                    type: "boolean",
+                    description:
+                      "replace every occurrence, not just the first (default: " +
+                      "false)",
+                  },
+                },
+              },
+            },
+          },
+          required: ["files"],
         },
       },
     },
@@ -1239,18 +2116,19 @@ export function fileTools(): OpenAiFunctionTool[] {
 /** System-prompt paragraph for the file tools (tools are always available). */
 export function fileSystemBlock(): string {
   return (
-    "\n\nFile access: six built-in file tools — `read_file`, `grep_file`, " +
-    "`edit_file`, `write_file`, `download_file`, `list_files`. They are " +
-    "sandboxed to the directory you were launched in and its subdirectories; " +
-    "any path that would leave it (absolute, `..`, or symlink) is rejected by " +
-    "the client. Client-managed state is protected: writes to `.git/`, " +
-    "`.slask-state/checkpoint.json`, and `.slask-ralph/` are blocked, while " +
-    "`plan.md` remains writable. Secret-looking files (`.env`, `*.key`, " +
-    "`*.pem`, `id_rsa`, …) are blocked for reading by default (set " +
+    "\n\nFile access: eight built-in file tools — `read_file`, `grep_file`, " +
+    "`search_code`, `edit_file`, `write_file`, `patch_files`, `download_file`, " +
+    "`list_files`. They are sandboxed to the directory you were launched in and " +
+    "its subdirectories; any path that would leave it (absolute, `..`, or " +
+    "symlink) is rejected by the client. Client-managed state is protected: " +
+    "writes to `.git/`, `.slask-state/checkpoint.json`, and `.slask-ralph/` are " +
+    "blocked, while `plan.md` remains writable. Secret-looking files (`.env`, " +
+    "`*.key`, `*.pem`, `id_rsa`, …) are blocked for reading by default (set " +
     "`.slask/sensitive.enabled` or `SLASK_SENSITIVE_ENABLED=true` to reveal). " +
     "Each tool's schema lists its parameters, limits, and how to use it: large " +
-    "files go through `read_file` byte ranges, `write_file` with " +
-    "`append: true` per chunk, and `edit_file` for targeted changes."
+    "files go through `read_file` byte or line ranges, `write_file` with " +
+    "`append: true` per chunk, `edit_file` for single-file targeted changes, and " +
+    "`patch_files` for multi-file atomic edits."
   );
 }
 
@@ -1273,22 +2151,60 @@ export async function callFileTool(
         args.path,
         args.offset,
         args.bytes,
+        args.start_line,
+        args.end_line,
       );
-      let header =
-        r.path + ": " + r.totalBytes + " byte" + (r.totalBytes === 1 ? "" : "s");
-      if (r.returnedBytes === 0) {
-        header +=
-          " — nothing to return (offset " +
-          r.start +
-          " is at or past the file's end)";
+      let header;
+      if (r.totalLines !== undefined) {
+        header =
+          r.path +
+          ": " +
+          r.totalLines +
+          " line" +
+          (r.totalLines === 1 ? "" : "s") +
+          " (" +
+          r.totalBytes +
+          " byte" +
+          (r.totalBytes === 1 ? "" : "s") +
+          ")";
+        if (
+          r.lineStart === undefined ||
+          r.lineEnd === undefined ||
+          r.lineStart > r.lineEnd
+        ) {
+          header += " — no lines in range";
+        } else {
+          header += " — returned lines " + r.lineStart + "-" + r.lineEnd;
+          if (r.truncated) {
+            header +=
+              "; file exceeds line-read cap (" +
+              MAX_LINE_READ_BYTES +
+              " bytes, " +
+              Math.ceil(r.totalBytes / MAX_LINE_READ_BYTES) +
+              " more pages may be unread)";
+          }
+        }
       } else {
-        const end = r.start + r.returnedBytes;
-        const range =
-          "(bytes " + r.start + "-" + end + " of " + r.totalBytes + ")";
-        if (r.truncated) {
-          header += " " + range + "; more available, next offset " + end;
-        } else if (r.start > 0) {
-          header += " " + range;
+        header =
+          r.path +
+          ": " +
+          r.totalBytes +
+          " byte" +
+          (r.totalBytes === 1 ? "" : "s");
+        if (r.returnedBytes === 0) {
+          header +=
+            " — nothing to return (offset " +
+            r.start +
+            " is at or past the file's end)";
+        } else {
+          const end = r.start + r.returnedBytes;
+          const range =
+            "(bytes " + r.start + "-" + end + " of " + r.totalBytes + ")";
+          if (r.truncated) {
+            header += " " + range + "; more available, next offset " + end;
+          } else if (r.start > 0) {
+            header += " " + range;
+          }
         }
       }
       text = r.content === "" ? header : header + "\n" + r.content;
@@ -1304,6 +2220,9 @@ export async function callFileTool(
         args.ignore_case,
       );
       break;
+    case "search_code":
+      text = await searchCodeInBase(baseDir, args);
+      break;
     case "edit_file": {
       const r = await editFileInBase(
         baseDir,
@@ -1313,17 +2232,31 @@ export async function callFileTool(
         args.replaceAll,
       );
       text =
-        "edited " + r.path + ": replaced " + r.matched + " occurrence(s)";
+        "edited " + r.path + ": replaced " + r.matched + " occurrence(s) (" +
+        r.added + "+/" + r.removed + "-)";
+      if (r.diff !== undefined) text += "\n" + r.diff;
       break;
     }
     case "write_file": {
       const r = await writeFileInBase(baseDir, args.path, args.content, args.append);
       text =
-        r.appended
-          ? "appended " + r.bytes + " bytes to " + r.path + (r.created ? " (new file)" : "")
-          : "wrote " + r.bytes + " bytes to " + r.path + (r.created ? " (new file)" : "");
+        (r.appended ? "appended" : "wrote") +
+        " " +
+        r.bytes +
+        " bytes to " +
+        r.path +
+        (r.created ? " (new file)" : "") +
+        " (" +
+        r.added +
+        "+/" +
+        r.removed +
+        "-)";
+      if (r.diff !== undefined && r.created === false) text += "\n" + r.diff;
       break;
     }
+    case "patch_files":
+      text = await patchFilesInBase(baseDir, args);
+      break;
     case "download_file": {
       const r = await downloadFileInBase(baseDir, args.url, args.path);
       text =
