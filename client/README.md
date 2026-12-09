@@ -413,15 +413,17 @@ bundled scripts are also shown in the startup banner and via the agent's
 
 ## File tools
 
-The client ships six **built-in** file tools that are always available to the
+The client ships eight **built-in** file tools that are always available to the
 agent (they appear in the startup banner alongside server and skill tools):
 
 | Tool            | What it does                                             | Required args             |
 |-----------------|----------------------------------------------------------|---------------------------|
 | `read_file`     | read a plain-text file — the whole file, or a byte range via `offset`/`bytes` | `path`, optional `offset`, `bytes` |
 | `grep_file`     | show only the lines of a file that match a pattern (regex, case-insensitive by default; line numbers, optional 0-3 lines of context, max 50 matches) — look inside a large file without reading it | `path`, `pattern`, optional `context`, `max_matches`, `ignore_case` |
+| `search_code`   | recursive regex search across many files under a directory — honors `.gitignore` + local ignores, skips runtime dirs and non-text files, returns bounded matches with file names and line numbers, include/exclude glob filters | `pattern`, optional `dir`, `context`, `max_matches`, `max_line`, `include`, `exclude`, `ignore_case` |
 | `edit_file`     | atomic search-and-replace; never modifies unless it succeeds | `path`, `search`, `replace`, optional `replaceAll` |
 | `write_file`    | create or overwrite a file, or append with `append: true` (parent dirs created as needed) | `path`, `content`, optional `append` |
+| `patch_files`   | apply a multi-file patch atomically — the whole patch is validated before anything is written, so a single bad entry leaves no files changed; per-entry full rewrite `{path, content}` or search-and-replace `{path, search, replace, replaceAll?}` | `files` (non-empty array) |
 | `download_file` | download a file from an HTTP/HTTPS URL into the launch directory — 50 MiB and 5 min limits; target written only after the full download completes | `url`, optional `path` |
 | `list_files`    | list a directory's entries — files and directories (directories end with `/`) — relative to the directory being listed; optional glob `pattern` (`*` never crosses `/`, `**` does, dotfiles match), `recursive: true` walks the whole tree, `max_count` bounds the result (default 100, cap 1000; the total found is always reported) | `path`, optional `pattern`, `recursive`, `max_count` |
 
@@ -473,7 +475,7 @@ agent (they appear in the startup banner alongside server and skill tools):
   truncation is visible. Symlinked subdirectories that resolve outside the
   launch directory are listed by name but never entered.
 
-**Sandbox (enforced in client code, not by the agent).** All six tools only
+**Sandbox (enforced in client code, not by the agent).** All eight tools only
 touch paths under the **launch directory** — the directory where
 `slask-client` was started — and its subdirectories. Refused by the client,
 as model-actionable `ERROR calling …` feed-back:

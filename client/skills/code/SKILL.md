@@ -18,17 +18,22 @@ the model reads to decide whether to use it.
 
 1. **Clarify only if ambiguous.** Ask 1-3 pointed questions, or state the
    assumption you will proceed with and keep going.
-2. **Explore before writing.** `grep_file` for the symbols and patterns you will
-   touch, `list_files` to locate related files, then `read_file` the exact ranges
-   — never a whole file when a range suffices. Find an existing precedent and
-   mirror its conventions (naming, error handling, style).
+2. **Explore before writing.** `search_code` for a repo-wide regex across many
+   files (it honors `.gitignore`, skips runtime dirs, and bounds the results);
+   `grep_file` to look inside one large file; `list_files` to locate related
+   files; then `read_file` the exact ranges — never a whole file when a range
+   suffices. Find an existing precedent and mirror its conventions (naming,
+   error handling, style).
 3. **Plan briefly.** Name the minimal set of file changes plus the exact check
    you will run (1-2 lines).
 4. **Implement in small coherent edits.** One logical change per edit. Match the
    file's indentation, style, and error-handling; do not "clean up" unrelated
    code while you are here. Prefer `edit_file` (targeted) over `write_file`;
-   to append to a large file use `write_file` with `append: true` (first chunk
-   with the default overwrite, then each following chunk with `append: true`).
+   for a coherent set of changes across several files prefer `patch_files`
+   (one atomic operation — the whole patch is validated before any file is
+   written, so a single bad entry leaves nothing changed). To append to a large
+   file use `write_file` with `append: true` (first chunk with the default
+   overwrite, then each following chunk with `append: true`).
 5. **Verify — and report it honestly.** The client names this repo's checks in
    your system prompt (from its `package.json`: `typecheck`/`build`/`test`/`lint`
    plus the canonical full check). Run the relevant one via the built-in

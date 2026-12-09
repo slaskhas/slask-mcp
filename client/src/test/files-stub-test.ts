@@ -20,6 +20,7 @@ import { join } from "node:path";
 import type { CallToolResult } from "../types.js";
 import {
   callFileTool,
+  FILE_TOOL_NAMES,
   downloadFileInBase,
   editFileInBase,
   fileTools,
@@ -27,10 +28,12 @@ import {
   grepFileInBase,
   listFilesInBase,
   MAX_DOWNLOAD_BYTES,
+  patchFilesInBase,
   resolveExistingInBase,
   resolveInBase,
   readFileInBase,
   resetFileState,
+  searchCodeInBase,
   writeFileInBase,
 } from "../files.js";
 
@@ -299,17 +302,19 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
 }
 
 // ---------------------------------------------------------------------------
-// 6. fileTools(): 6 tools, names, required arrays, non-empty descriptions ----
+// 6. fileTools(): 8 tools, names, required arrays, non-empty descriptions ----
 // ---------------------------------------------------------------------------
 {
   const tools = fileTools();
-  assert(tools.length === 6, String(tools.length));
+  assert(tools.length === 8, String(tools.length));
   const byName = new Map(tools.map((t) => [t.function.name, t]));
   for (const n of [
     "read_file",
     "grep_file",
+    "search_code",
     "edit_file",
     "write_file",
+    "patch_files",
     "download_file",
     "list_files",
   ]) {
@@ -317,14 +322,18 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   }
   const req = (t: any) => JSON.stringify(t.function.parameters.required);
   assert(req(byName.get("read_file")!) === JSON.stringify(["path"]));
+  assert(req(byName.get("search_code")!) === JSON.stringify(["pattern"]));
   assert(req(byName.get("edit_file")!) === JSON.stringify(["path", "search", "replace"]));
   assert(req(byName.get("write_file")!) === JSON.stringify(["path", "content"]));
+  assert(req(byName.get("patch_files")!) === JSON.stringify(["files"]));
   assert(req(byName.get("download_file")!) === JSON.stringify(["url"]));
   assert(req(byName.get("list_files")!) === JSON.stringify(["path"]));
   const rp = (byName.get("read_file")!.function.parameters) as any;
   assert(rp.properties.path.type === "string", "read_file.path should be a string");
   assert(rp.properties.offset.type === "integer", "read_file.offset should be an integer");
   assert(rp.properties.bytes.type === "integer", "read_file.bytes should be an integer");
+  assert(rp.properties.start_line.type === "integer", "read_file.start_line should be an integer");
+  assert(rp.properties.end_line.type === "integer", "read_file.end_line should be an integer");
   const wp = (byName.get("write_file")!.function.parameters) as any;
   assert(wp.properties.append.type === "boolean", "write_file.append should be a boolean");
   const lp = (byName.get("list_files")!.function.parameters) as any;
@@ -335,13 +344,18 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   const dp = (byName.get("download_file")!.function.parameters) as any;
   assert(dp.properties.url.type === "string", "download_file.url should be a string");
   assert(dp.properties.path.type === "string", "download_file.path should be a string");
+  const sp = (byName.get("search_code")!.function.parameters) as any;
+  assert(sp.properties.pattern.type === "string", "search_code.pattern should be a string");
+  assert(sp.properties.ignore_case.type === "boolean", "search_code.ignore_case should be a boolean");
+  const pp = (byName.get("patch_files")!.function.parameters) as any;
+  assert(pp.properties.files.type === "array", "patch_files.files should be an array");
   for (const t of tools) {
     assert(t.type === "function", t.function.name);
     const d = t.function.description;
     assert(typeof d === "string" && d.length > 0, t.function.name);
     assert(d.includes("launch directory"), t.function.name);
   }
-  console.log("PASS test6 — fileTools() shape (six tools)");
+  console.log("PASS test6 — fileTools() shape (eight tools)");
 }
 
 // ---------------------------------------------------------------------------
@@ -930,6 +944,260 @@ const disk = async (p: string): Promise<string> => readFile(p, "utf8");
   assert(nw.bytes === 3, String(nw.bytes));
 
   console.log("PASS test16 — stale-write conflict (external mod blocks; re-read clears; new file OK)");
+}
+
+// ---------------------------------------------------------------------------
+// 17. search_code: recursive regex search honoring .gitignore + default
+//     ignored dirs, include/exclude path globs, 1-based line numbers, the
+//     max_matches cap; invalid regex → literal search; routed via
+//     callFileTool ----------------------------------------------------------
+// ---------------------------------------------------------------------------
+{
+  await mkdir(join(root, "sc", "src"), { recursive: true });
+  await mkdir(join(root, "sc", "build"), { recursive: true });
+  await writeFile(join(root, "sc", ".gitignore"), "build/\n*.min.js\n");
+  await writeFile(join(root, "sc", "src", "a.js"), "alpha\nfoo bar\n");
+  await writeFile(join(root, "sc", "src", "b.txt"), "bar baz\nqaz\n");
+  await writeFile(join(root, "sc", "build", "c.js"), "bar quux\n");
+  await writeFile(join(root, "sc", "d.min.js"), "bar min\n");
+
+  const r = await searchCodeInBase(root, { pattern: "bar", dir: "sc" });
+  assert(/^search_code: bar — 2 matches across 2 file\(s\)\n/.test(r), r);
+  assert(r.includes("sc/src/a.js: 1 match"), r);
+  assert(r.includes("L2: foo bar"), r);
+  assert(r.includes("L1: bar baz"), r);
+  assert(!r.includes("build"), "gitignored dir must not be searched");
+  assert(!r.includes("d.min.js"), "gitignored pattern must not be searched");
+
+  const ri = await searchCodeInBase(root, {
+    pattern: "bar",
+    dir: "sc",
+    include: "**/*.js",
+  });
+  assert(/across 1 file/.test(ri), ri);
+  assert(ri.includes("sc/src/a.js: 1 match"), ri);
+  assert(!ri.includes("b.txt"), ri);
+
+  const rx = await searchCodeInBase(root, {
+    pattern: "bar",
+    dir: "sc",
+    exclude: "**/*.txt",
+  });
+  assert(rx.includes("sc/src/a.js: 1 match"), rx);
+  assert(!rx.includes("b.txt"), rx);
+
+  // Invalid regex falls back to a literal search → no hits, header only.
+  const rl = await searchCodeInBase(root, { pattern: "bar(", dir: "sc" });
+  assert(/^search_code: bar\( — 0 matches across 0 file\(s\)$/.test(rl), rl);
+
+  // 100 hits in one file → only the first 30 (default cap) are shown.
+  await writeFile(
+    join(root, "sc", "many.txt"),
+    Array.from({ length: 100 }, () => "hit x").join("\n"),
+  );
+  const rc = await searchCodeInBase(root, { pattern: "hit", dir: "sc" });
+  assert(/search_code: hit — 100 matches across 1 file\(s\)/.test(rc), rc);
+  assert(/showing the first 30/.test(rc), rc);
+
+  const rt = await callFileTool(root, "search_code", { pattern: "bar", dir: "sc" });
+  assert(rt.isError === false, JSON.stringify(rt));
+  assert(textOf(rt).includes("2 matches across 2 file(s)"), textOf(rt));
+  assert(textOf(rt).includes("L2: foo bar"), textOf(rt));
+
+  console.log("PASS test17 — search_code (gitignore, globs, line numbers, cap, router)");
+}
+
+// ---------------------------------------------------------------------------
+// 18. patch_files: mixed edit / rewrite / new entries in one patch, the whole
+//     patch validated before application (a bad entry leaves every file
+//     untouched), per-file report with a small diff; snapshot persisted;
+//     protected / missing-file / malformed entries rejected; router ----------
+// ---------------------------------------------------------------------------
+{
+  resetFileState();
+  await mkdir(join(root, "pc"), { recursive: true });
+  const P = "pc";
+  await writeFile(join(root, P, "one.txt"), "one\n");
+  await writeFile(join(root, P, "two.txt"), "two\n");
+
+  const ok = await patchFilesInBase(root, {
+    files: [
+      { path: P + "/one.txt", search: "one", replace: "ONE", replaceAll: true },
+      { path: P + "/two.txt", content: "TWO\n" },
+      { path: P + "/three.txt", content: "three\n" },
+    ],
+  });
+  assert(ok.startsWith("patch_files: applied 3 file(s)"), ok);
+  assert(ok.includes("edit pc/one.txt (1+/-1)"), ok);
+  assert(ok.includes("write pc/two.txt (1+/-1)"), ok);
+  assert(ok.includes("new pc/three.txt (0+/-0)"), ok);
+  assert((await disk(join(root, P, "one.txt"))) === "ONE\n", "edit applied");
+  assert((await disk(join(root, P, "two.txt"))) === "TWO\n", "rewrite applied");
+  assert((await disk(join(root, P, "three.txt"))) === "three\n", "new file applied");
+
+  const snapRaw = await readFile(
+    join(root, ".slask-state", "coding.snapshot.json"),
+  ).catch(() => "");
+  assert(snapRaw.length > 0, "snapshot persisted after patch");
+  assert(
+    snapRaw.includes(Buffer.from("one\n").toString("base64")) &&
+      snapRaw.includes(Buffer.from("two\n").toString("base64")),
+    "pre-edit bytes recorded for undo",
+  );
+
+  // Atomic: a bad second entry must leave the first (good) entry unapplied.
+  const before =
+    (await disk(join(root, P, "one.txt"))) +
+    "|" +
+    (await disk(join(root, P, "two.txt")));
+  const mBad = await thrown(() =>
+    patchFilesInBase(root, {
+      files: [
+        { path: P + "/one.txt", content: "MUST_NOT_APPLY\n" },
+        { path: P + "/two.txt", search: "NOPE", replace: "X" },
+      ],
+    }),
+  );
+  assert(/no match/.test(mBad), mBad);
+  assert(
+    before ===
+      (await disk(join(root, P, "one.txt"))) +
+      "|" +
+      (await disk(join(root, P, "two.txt"))),
+    "a bad entry must leave every file unchanged",
+  );
+
+  const mProt = await thrown(() =>
+    patchFilesInBase(root, {
+      files: [{ path: ".git/scope.txt", content: "x\n" }],
+    }),
+  );
+  assert(/is blocked/.test(mProt), mProt);
+
+  const mNew = await thrown(() =>
+    patchFilesInBase(root, {
+      files: [{ path: P + "/brandnew.txt", search: "x", replace: "y" }],
+    }),
+  );
+  assert(/needs an existing file/.test(mNew), mNew);
+
+  const mEmpty = await thrown(() => patchFilesInBase(root, { files: [] }));
+  assert(/non-empty array/.test(mEmpty), mEmpty);
+
+  const mEntry = await thrown(() =>
+    patchFilesInBase(root, { files: [{ path: P + "/x.txt" }] }),
+  );
+  assert(/needs `content`/.test(mEntry), mEntry);
+
+  const rt = await callFileTool(root, "patch_files", {
+    files: [{ path: P + "/two.txt", content: "TWO2\n" }],
+  });
+  assert(rt.isError === false, JSON.stringify(rt));
+  assert(textOf(rt).startsWith("patch_files: applied 1 file(s)"), textOf(rt));
+  assert((await disk(join(root, P, "two.txt"))) === "TWO2\n", textOf(rt));
+
+  console.log("PASS test18 — patch_files (mixed entries, atomic on failure, report, router)");
+}
+
+// ---------------------------------------------------------------------------
+// 19. read_file line mode: start_line / end_line (1-based, inclusive)
+//     alongside byte mode — byte results carry no line fields, start-after-end
+//     → "no lines in range", out-of-range start clamps, >2MiB sets
+//     `truncated`; all exercised through callFileTool --------------------
+// ---------------------------------------------------------------------------
+{
+  const range = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"; // 10 lines / 20 bytes
+  await writeFile(join(root, "range.txt"), range);
+
+  const r = await readFileInBase(root, "range.txt", undefined, undefined, 3, 7);
+  assert(r.content === "c\nd\ne\nf\ng", r.content);
+  assert(r.lineStart === 3 && r.lineEnd === 7 && r.totalLines === 10, "3..7");
+
+  const rs = await readFileInBase(root, "range.txt", undefined, undefined, 3);
+  assert(rs.content === "c\nd\ne\nf\ng\nh\ni\nj" && rs.lineEnd === 10, "start only");
+
+  const re = await readFileInBase(root, "range.txt", undefined, undefined, undefined, 4);
+  assert(re.content === "a\nb\nc\nd" && re.lineStart === 1, "end only");
+
+  const rn = await readFileInBase(root, "range.txt", undefined, undefined, 8, 4);
+  assert(rn.content === "" && rn.totalLines === 10, "start after end");
+
+  const rc = await readFileInBase(root, "range.txt", undefined, undefined, 100);
+  assert(rc.content === "j" && rc.lineStart === 10 && rc.lineEnd === 10, "clamp");
+
+  const rb = await readFileInBase(root, "range.txt", 0, 5);
+  assert(rb.content === "a\nb\nc" && rb.totalBytes === 20, rb.content);
+  assert(
+    rb.lineStart === undefined &&
+    rb.lineEnd === undefined &&
+    rb.totalLines === undefined,
+    "byte mode has no line fields",
+  );
+
+  const rt = await callFileTool(root, "read_file", {
+    path: "range.txt",
+    start_line: 2,
+    end_line: 3,
+  });
+  assert(rt.isError === false, JSON.stringify(rt));
+  const t = textOf(rt);
+  assert(/range\.txt: 10 lines \(20 bytes\) — returned lines 2-3/.test(t), t);
+  assert(t.includes("b\nc"), t);
+
+  const rtNo = await callFileTool(root, "read_file", {
+    path: "range.txt",
+    start_line: 8,
+    end_line: 4,
+  });
+  assert(/— no lines in range/.test(textOf(rtNo)), textOf(rtNo));
+
+  const big = Buffer.alloc(2100000).fill("a").toString("utf8");
+  await writeFile(join(root, "bigrange.txt"), big);
+  const rtBig = await callFileTool(root, "read_file", {
+    path: "bigrange.txt",
+    start_line: 1,
+  });
+  assert(/exceeds line-read cap/.test(textOf(rtBig)), textOf(rtBig));
+
+  console.log("PASS test19 — read_file line ranges (router, clamp, no-lines, truncation)");
+}
+
+// ---------------------------------------------------------------------------
+// 20. post-edit summaries: write_file / edit_file results carry added / removed
+//     line counts + a small diff; the on-disk bytes are exactly the written
+//     content (temp + rename — no truncation); router edit text -------------
+// ---------------------------------------------------------------------------
+{
+  resetFileState();
+  const w = await writeFileInBase(root, "diff.txt", "a\nb\nc\n");
+  assert(
+    w.created === true &&
+      w.added === 0 &&
+      w.removed === 0 &&
+      w.diff === undefined,
+    "new file: no diff",
+  );
+
+  const e = await editFileInBase(root, "diff.txt", "b", "B2\nB3", false);
+  assert(e.matched === 1 && e.added === 2 && e.removed === 1, e.added + "/" + e.removed);
+  assert(typeof e.diff === "string" && e.diff.includes("B2"), "edit diff missing B2");
+  assert((await disk(join(root, "diff.txt"))) === "a\nB2\nB3\nc\n", "edit exact");
+
+  const w2 = await writeFileInBase(root, "diff.txt", "a\nb\nc\n");
+  assert(!w2.created && w2.added === 1 && w2.removed === 2, w2.added + "/" + w2.removed);
+  assert(typeof w2.diff === "string", "rewrite has a diff");
+  assert((await disk(join(root, "diff.txt"))) === "a\nb\nc\n", "rewrite exact");
+
+  const rt = await callFileTool(root, "edit_file", {
+    path: "diff.txt",
+    search: "b",
+    replace: "B",
+  });
+  assert(rt.isError === false, JSON.stringify(rt));
+  assert(textOf(rt).includes("replaced 1 occurrence(s)"), textOf(rt));
+  assert((await disk(join(root, "diff.txt"))) === "a\nB\nc\n", "router edit exact");
+
+  console.log("PASS test20 — post-edit diffs (write_file, edit_file, exact content, router)");
 }
 
 await rm(root, { recursive: true, force: true });
