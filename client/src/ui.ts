@@ -8,7 +8,7 @@
 // (no TUI lib). `runOneShot` runs a single agent turn for a prompt and exits,
 // used by the `--prompt` flag.
 //
-// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /snapshot  /undo  /status /diff /verify  /schedule add|list|rm  /ralph  /quit /exit /q
+// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /profile  /snapshot  /undo  /status /diff /verify  /schedule add|list|rm  /ralph  /quit /exit /q
 
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -29,9 +29,10 @@ import {
   runAgentTurn,
   stripReasoning,
 } from "./agent.js";
-import { planningSystemBlock, readPlanFile, resolveContextBudget } from "./context.js";
+import { planningSystemBlock, readPlanFile, resolveContextBudget, sessionStateBlock } from "./context.js";
 import { listModelSelections, resolveModel } from "./models.js";
 import { saveState } from "./state.js";
+import { PROFILE_NAMES, filterToolsByProfile, type ToolProfile } from "./profiles.js";
 import {
   checkpointSystemBlock,
   clearCheckpoint,
@@ -232,6 +233,7 @@ const REPLY_HELP = [
   "  /model    switch the active model to a catalog model (/model <provider/id>; bare /model lists them)",
   "  /budget set the per-turn tool cap (/budget <N>; bare shows the current cap)",
   "  /verbose show or hide the tool-call trace (/verbose on|off; bare shows the state)",
+  "  /profile pick the tool profile for small models (core|research|code|all; bare lists + current)",
   "  /schedule manage scheduled jobs (add/list/rm)",
   "  /ralph    plan/run autonomous Ralph loops (coding or research); /ralph alone for help",
   "  /quit     (or /exit, /q, or Ctrl+C) leave the REPL",
@@ -346,7 +348,7 @@ const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
   "compact", "summarize", "plan", "snapshot", "undo",
   "status", "diff", "verify",
-  "model", "budget", "verbose", "schedule", "ralph",
+  "model", "budget", "verbose", "profile", "schedule", "ralph",
   "quit", "exit",
 ];
 // Kept in sync with parseScheduleCmd (below) and the /schedule help text.
@@ -385,6 +387,9 @@ export function slashCompletions(
     completeOn = last;
   } else if (lowerFirst === "/ralph") {
     candidates = RALPH_SUBCOMMANDS;
+    completeOn = last;
+  } else if (lowerFirst === "/profile") {
+    candidates = PROFILE_NAMES;
     completeOn = last;
   } else {
     return [[], ""];
@@ -436,6 +441,12 @@ export interface ChatState {
    * turn has been coding-relevant.
    */
   lastVerification?: VerificationState;
+  /**
+   * The active tool profile (set by `/profile`); trims the local tool list sent
+   * to the model so small models don't pay for irrelevant schemas. `undefined`
+   * = no filtering (the current default).
+   */
+  toolProfile?: ToolProfile;
 }
 
 // Open the OpenAI client, build the MCP tool list, and discover local skills
@@ -452,6 +463,7 @@ async function buildChatState(options: {
   selection?: string;
   contextWindow?: number;
   openai?: InstanceType<typeof OpenAI>;
+  toolProfile?: ToolProfile;
 }): Promise<ChatState> {
   const { registry, model } = options;
   const base = options.base ?? null;
@@ -489,6 +501,7 @@ async function buildChatState(options: {
     maxTokens: options.maxTokens,
     contextWindow: options.contextWindow,
     baseDir: process.cwd(),
+    toolProfile: options.toolProfile,
   };
 }
 
@@ -639,7 +652,7 @@ export async function runTurn(
     subagentSystemBlock() +
     gitSystemBlock() +
     checkpointSystemBlock();
-  const tools = restrictToolsForRole([
+  const allTools = restrictToolsForRole([
     ...openaiTools,
     ...fileTools(),
     sandboxTool(),
@@ -650,6 +663,15 @@ export async function runTurn(
     ...(skills.length > 0 ? [skillTool(skills), runScriptTool(skills)] : []),
     subagentTool(),
   ]);
+  // Profile filter: trim the local tool list to the session profile so small
+  // models don't pay for irrelevant schemas. MCP tools always pass through.
+  // `state.toolProfile` undefined/unknown → `filterToolsByProfile` returns the
+  // full list (the current behavior, no change).
+  const tools = filterToolsByProfile(
+    allTools,
+    state.toolProfile,
+    new Set(openaiTools.map((t) => t.function.name)),
+  );
   const callTool: (name: string, args: Record<string, unknown>) => Promise<CallToolResult> =
     (name, args) => {
     // Synthetic local tools (file, schedule, skill); every other name routes to
@@ -869,17 +891,22 @@ export async function summarizeHistory(
 }
 
 // In-place /compact swap: drop the old history and seed a single user-role
-// message holding the summary. Returns how many messages were replaced, so the
-// REPL can print a "compacted N messages" confirmation.
+// message holding the summary (plus the re-derived durable session state, when
+// non-empty). Returns how many messages were replaced, so the REPL can print a
+// "compacted N messages" confirmation. `stateBlock` is appended verbatim after
+// the model summary so goals, plan, changed files and verification survive
+// compaction byte-for-byte. Empty/omitted → byte-identical to the prior behavior.
 export function replaceHistoryWithSummary(
   history: ConversationMessage[],
   summary: string,
+  stateBlock?: string,
 ): number {
   const removed = history.length;
   history.length = 0;
+  const block = stateBlock ? "\n\n" + stateBlock : "";
   history.push({
     role: "user",
-    content: "## Summary of this conversation (generated via /compact)\n\n" + summary,
+    content: "## Summary of this conversation (generated via /compact)\n\n" + summary + block,
   });
   return removed;
 }
@@ -899,6 +926,7 @@ export async function startChat({
   selection,
   openai,
   showTools,
+  toolProfile,
 }: {
   registry: Registry;
   model: string;
@@ -910,8 +938,10 @@ export async function startChat({
   openai?: InstanceType<typeof OpenAI>;
   /** Initial `/verbose` setting (restored from saved state by the caller). */
   showTools?: boolean;
+  /** Initial tool profile (restored from saved state by the caller). */
+  toolProfile?: ToolProfile;
 }): Promise<void> {
-  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai });
+  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai, toolProfile });
   state.showTools = showTools;
   // Load the catalog's `provider/id` selection list once, before the REPL
   // starts, so the readline completer (which must be synchronous — it runs
@@ -1122,7 +1152,10 @@ export async function startChat({
           return loop();
         }
         spinner.stopDown();
-        const removed = replaceHistoryWithSummary(history, summary);
+        // Re-derive durable state (goal, plan, changed files, verification) from
+        // the *full pre-compact* history + disk so it survives byte-for-byte.
+        const stateBlock = await sessionStateBlock(state.baseDir, history, state.lastVerification);
+        const removed = replaceHistoryWithSummary(history, summary, stateBlock);
         console.log(
           color(
             "dim",
@@ -1301,6 +1334,38 @@ export async function startChat({
         console.log(color("green", `  tool trace is ${state.showTools === false ? "off — only answers are shown" : "on"}.`));
         return loop();
       }
+      // /profile — pick the tool profile for this session. It trims the *local*
+      // tool list handed to the model so small models don't pay for irrelevant
+      // schemas (MCP tools always pass through). `undefined` (default) / `all`
+      // = the full tool list, i.e. the prior behavior.
+      //   /profile          list profiles + current
+      //   /profile <name>   set the profile (core|research|code|all)
+      if (parts.length > 0 && parts[0].toLowerCase() === "/profile") {
+        process.stdout.write("\n");
+        const arg = (parts[1] ?? "").toLowerCase();
+        if (arg === "") {
+          const current = state.toolProfile ?? "all (no filtering)";
+          console.log(`  tool profiles (trim the local tool list for this session):\n    now: ${current}`);
+          for (const name of PROFILE_NAMES) {
+            const cur = state.toolProfile === name ? " (current)" : "";
+            console.log(`    ${name}${cur}`);
+          }
+          return loop();
+        }
+        if (!PROFILE_NAMES.includes(arg as ToolProfile)) {
+          console.log(
+            color(
+              "yellow",
+              `  usage: /profile ${PROFILE_NAMES.join("|")} (now: ${state.toolProfile ?? "all (no filtering)"})`
+            )
+          );
+          return loop();
+        }
+        state.toolProfile = arg as ToolProfile;
+        await saveState({ toolProfile: state.toolProfile });
+        console.log(color("green", `  tool profile is now ${state.toolProfile}.`));
+        return loop();
+      }
       // /budget — set (or view) the per-turn tool-call cap for this session.
       //   /budget <N>    set the cap to N (positive integer)
       //   /budget        show the current effective cap
@@ -1402,6 +1467,7 @@ export async function runOneShot({
   openai,
   quiet,
   answerOnly,
+  toolProfile,
 }: {
   registry: Registry;
   model: string;
@@ -1419,8 +1485,11 @@ export async function runOneShot({
   // Print only the final answer on stdout (no banner, prompt echo, tool trace
   // or spinner); errors go to stderr. For scripts: `slask-client -p … -a`.
   answerOnly?: boolean;
+  // Optional tool profile for this one-shot turn. `undefined` (the default)
+  // leaves the full tool list (stable output for scheduled/scripted runs).
+  toolProfile?: ToolProfile;
 }): Promise<number> {
-  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai });
+  const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai, toolProfile });
   if (!quiet && !answerOnly) {
     printBanner(state, false);
   }

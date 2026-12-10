@@ -800,6 +800,7 @@ async function main(): Promise<void> {
         contextWindow: topModel.contextWindow,
         selection: topModel.selection,
         showTools: saved.showTools,
+        toolProfile: saved.toolProfile,
       });
     }
     return;

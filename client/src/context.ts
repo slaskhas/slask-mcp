@@ -17,9 +17,12 @@
 //      (pruneable) context.
 
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { envContextTokens, envInt } from "./agent.js";
+import { loadSnapshot } from "./snapshot.js";
+import type { ConversationMessage } from "./types.js";
+import type { VerificationState } from "./verify.js";
 
 // Fraction of the model's token window (converted to chars) we let the whole
 // transcript use before pruning begins. Kept under 1.0 to always leave headroom
@@ -114,4 +117,60 @@ export function planningSystemBlock(): string {
     "For a large multi-area *implementation*, prefer /ralph (with the prd skill for a " +
     "spec) over trying it all in this one context. Keep the plan concise.\n"
   );
+}
+
+/**
+ * A small, stable block of *durable* session state that survives pruning and
+ * compaction. `summarizeHistory` is model-generated and may drop specifics
+ * (file paths, plan, verification state); this block is re-derivable from the
+ * disk + the current history, so it is re-appended *verbatim* after each
+ * compaction rather than re-guessed. Only non-empty sections are emitted;
+ * returns `""` when there is nothing durable to preserve (failure-safe: the
+ * caller then behaves exactly as it did before this fix).
+ *
+ * Sections:
+ *   Goal — the first user message (capped), the session's intent.
+ *   Plan — the durable plan file (`.slask-state/plan.md`, capped).
+ *   Changed files — the client's running snapshot (its undo scope), sorted.
+ *   Verification — the last coding turn's authoritative `Verification (client)` state.
+ */
+export async function sessionStateBlock(
+  baseDir: string,
+  history: ConversationMessage[],
+  lastVerification?: VerificationState,
+): Promise<string> {
+  const sections: string[] = [];
+
+  // Goal — the first user message, capped to 2000 chars.
+  const goal =
+    history
+      .find((m) => m.role === "user" && typeof m.content === "string" && m.content.trim() !== "")
+      ?.content ??
+    "";
+  if (goal.trim() !== "") {
+    sections.push(`**Goal**\n${goal.slice(0, 2000)}`);
+  }
+
+  // Plan — the durable plan file (capped, skip when absent/empty).
+  const plan = await readPlanFile(baseDir);
+  if (plan && plan.trim() !== "") {
+    sections.push(`**Plan**\n${plan.slice(0, 4000)}`);
+  }
+
+  // Changed files — the client's running snapshot (its undo scope), sorted.
+  const snap = await loadSnapshot(baseDir);
+  const changed = Object.keys(snap.entries)
+    .map((p) => relative(baseDir, p))
+    .sort();
+  if (changed.length > 0) {
+    sections.push(`**Changed files**\n${changed.join("\n")}`);
+  }
+
+  // Verification — the last coding turn's authoritative state.
+  if (lastVerification !== undefined) {
+    sections.push(`**Verification**\n${lastVerification}`);
+  }
+
+  if (sections.length === 0) return "";
+  return "## Durable session state\n\n" + sections.join("\n\n") + "\n";
 }

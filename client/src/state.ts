@@ -7,11 +7,15 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { PROFILE_NAMES, type ToolProfile } from "./profiles.js";
+
 export interface SessionState {
   /** models.json `provider/id` last chosen with `/model`. */
   model?: string;
   /** Last `/verbose` setting (false = tool trace hidden). */
   showTools?: boolean;
+  /** Last `/profile` setting (tool profile); see `profiles.ts`. */
+  toolProfile?: ToolProfile;
 }
 
 const STATE_FILE_NAME = ".slask-state.json";
@@ -34,6 +38,9 @@ export async function loadState(file: string = defaultFile()): Promise<SessionSt
   const state: SessionState = {};
   if (typeof p.model === "string" && p.model !== "") state.model = p.model;
   if (typeof p.showTools === "boolean") state.showTools = p.showTools;
+  if (typeof p.toolProfile === "string" && PROFILE_NAMES.includes(p.toolProfile as ToolProfile)) {
+    state.toolProfile = p.toolProfile as ToolProfile;
+  }
   return state;
 }
 

@@ -50,12 +50,14 @@ export function envContextTokens(): number | undefined {
   return Number.isInteger(n) && n >= 2000 ? n : undefined;
 }
 
-// Context control (both off by default; Ralph iterations switch them on so a
-// run fits the model's context window):
+// Context control. Chat turns always derive a per-turn budget from the model's
+// declared `contextWindow` (`resolveContextBudget`), so pruning + result capping
+// are ON by default; Ralph iterations do the same per iteration so a long run
+// fits the model's window. Positive env knobs override the derived values:
 //   SLASK_MAX_TOOL_RESULT_CHARS  cap each tool result (head kept, rest dropped)
 //   SLASK_CONTEXT_CHARS          budget for the whole message list; when over,
 //                                the oldest tool outputs are replaced by a stub
-const PRUNED_STUB = "[older tool output removed to save context]";
+export const PRUNED_STUB = "[older tool output removed to save context]";
 
 /** Truncate `s` to `max` chars (0/negative = unlimited), with a notice. */
 export function capText(s: string, max: number): string {

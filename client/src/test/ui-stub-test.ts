@@ -584,7 +584,7 @@ try {
 
     const allTop = [
       "help", "tools", "skills", "reset", "clear",
-      "compact", "summarize", "plan", "snapshot", "undo", "status", "diff", "verify", "model", "budget", "verbose", "schedule", "ralph",
+      "compact", "summarize", "plan", "snapshot", "undo", "status", "diff", "verify", "model", "budget", "verbose", "profile", "schedule", "ralph",
       "quit", "exit",
     ];
     const scheduleSubs = ["add", "list", "rm"];
@@ -611,7 +611,8 @@ try {
     assertPairs("/r", [allTop.filter((c) => c.startsWith("r")), "r"], "/r ambiguous");
     assertPairs("/s", [allTop.filter((c) => c.startsWith("s")), "s"], "/s ambiguous");
     assertPairs("/HEL", [["help"], "HEL"], "/HEL uppercase");
-    assertPairs("/p", [["plan"], "p"], "/p unique -> plan");
+    // "plan" and "profile" both start with "p" -> ambiguous, second Tab lists both.
+    assertPairs("/p", [allTop.filter((c) => c.startsWith("p")), "p"], "/p ambiguous -> plan/profile");
     assertPairs("/unknown", [allTop, "unknown"], "/unknown no-hit fallback");
 
     // /schedule subcommand completion.

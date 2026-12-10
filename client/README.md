@@ -313,6 +313,7 @@ slask-agent >
 | /verify   | the last coding turn's Verification (client) state |
 | /model    | switch the active model: /model <provider/id> |
 | /budget   | set the per-turn tool cap (/budget <N>)       |
+| /profile  | trim the local tool list for small models: /profile <core|research|code|all> (bare lists profiles + current) |
 | /verbose  | show or hide the tool-call trace              |
 | /schedule | manage scheduled jobs (`add` / `list` / `rm`) |
 | /ralph    | plan/run Ralph loops (coding or research)     |
@@ -559,12 +560,13 @@ back to the host shell.
 
 ## Saved session state
 
-The interactive chat remembers your last `/model` choice and `/verbose`
-setting between sessions in `.slask-state.json` (in the directory where the
-client is run, like `.env` / `mcp.json`; gitignored). On the next start the
-saved model is used unless you pass `--model`, and a saved model that is no
-longer in `models.json` falls back to the default with a warning. One-shot
-(`--prompt`) runs ignore saved state. Delete the file to reset.
+The interactive chat remembers your last `/model` choice, `/verbose`
+setting, and `/profile` tool profile between sessions in `.slask-state.json`
+(in the directory where the client is run, like `.env` / `mcp.json`;
+gitignored). On the next start the saved model is used unless you pass
+`--model`, and a saved model that is no longer in `models.json` falls back to
+the default with a warning. One-shot (`--prompt`) runs ignore saved state.
+Delete the file to reset.
 
 ## Scheduled jobs
 
@@ -799,6 +801,24 @@ round-trips per turn):
 A failed tool call (unknown tool, transport error, or a server 4xx/5xx) is returned to
 the model as an `ERROR calling …` message so it can adapt and continue — the session does
 not crash.
+
+**Context scaling for long sessions.** Before each model call, a turn runs under two
+budgets resolved from the model's `contextWindow` (via `MAX_CONTEXT_TOKENS`, default
+32768 tokens): the whole message list is capped at about half the window in characters
+(`contextChars` = `floor(window × 0.5 × 3)`, overridable with a positive
+`SLASK_CONTEXT_CHARS`) and each tool result at `maxResultChars` (default 16384 chars,
+`SLASK_MAX_TOOL_RESULT_CHARS`). When the list outgrows the budget, `pruneMessages`
+stubs the oldest messages with a `PRUNED_STUB` placeholder — every stubbed
+`tool_call_id` is kept, so pruning never orphans a tool message and the conversation
+stays well-formed. `/compact` replaces history with a model summary, then re-appends a
+durable "session state" block (Goal, Plan, Changed files, Verification) re-derived
+byte-for-byte from the pre-compaction history, so compaction preserves current-work
+detail, not just prose. `/profile` trims the local (synthetic) tool list to one of four
+profiles — `core` (read-only), `research` (adds `run_command`), `code` (adds file
+mutation, git commit, sandbox), `all` (the full list, i.e. the prior behavior) — so small
+models pay only for the schemas they use; MCP tools always pass through, and `undefined`/
+unknown keep everything. The chosen profile is saved in `.slask-state.json` and restored
+on next start.
 
 ## Errors
 
