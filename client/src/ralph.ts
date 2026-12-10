@@ -972,16 +972,16 @@ export interface RalphOutcome {
   message?: string;
 }
 
-function tail(s: string, n = 1500): string {
+export function tail(s: string, n = 1500): string {
   const t = s.trim();
   return t.length > n ? "…" + t.slice(-n) : t;
 }
 
-function shq(s: string): string {
+export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-const defaultExec = (cmd: string, cwd: string, timeoutMs: number): Promise<ExecResult> =>
+export const defaultExec = (cmd: string, cwd: string, timeoutMs: number): Promise<ExecResult> =>
   new Promise((resolve) => {
     const child = spawn("sh", ["-c", cmd], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
@@ -1003,7 +1003,7 @@ const defaultExec = (cmd: string, cwd: string, timeoutMs: number): Promise<ExecR
   });
 
 /** Paths git reports as dirty (porcelain v1; a rename line yields the new path). `null` when not a git repo. */
-async function porcelainPaths(exec: NonNullable<RunRalphOptions["execFn"]>, base: string): Promise<string[] | null> {
+export async function porcelainPaths(exec: NonNullable<RunRalphOptions["execFn"]>, base: string): Promise<string[] | null> {
   const s = await exec("git status --porcelain", base, 30_000);
   if (s.code !== 0) return null;
   const paths = s.output
@@ -1035,14 +1035,14 @@ async function taskFilesForCommit(
 }
 
 /** Stage exactly `files` (allowing deletions) and commit; no-op when the list is empty. */
-async function commitScoped(
+export async function commitScoped(
   exec: NonNullable<RunRalphOptions["execFn"]>,
   base: string,
   files: string[],
   message: string,
 ): Promise<string> {
   if (files.length === 0) return "nothing to commit";
-  const add = await exec(`git add --allow-delete -- ${files.map(shq).join(" ")}`, base, 60_000);
+  const add = await exec(`git add -- ${files.map(shq).join(" ")}`, base, 60_000);
   if (add.code !== 0) return `git add failed: ${tail(add.output, 200)}`;
   const c = await exec(`git commit -m ${shq(message)}`, base, 60_000);
   return c.code === 0 ? "committed" : `git commit failed: ${tail(c.output, 200)}`;

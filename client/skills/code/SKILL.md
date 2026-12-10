@@ -58,9 +58,17 @@ the model reads to decide whether to use it.
    available); say "Verification: *not run* (no check tool could run in this
    workspace); run the canonical check to confirm." "Done" is honest only after a
    real check exits 0.
-6. **Commit.** Load the `example` skill (`invoke_skill` name `example`) for
-   message format: imperative subject under 50 chars, one logical change per
-   commit, and the attribution line.
+6. **Commit — only when the user asks, only what you changed.** Before
+   committing, review the working tree with the read-only `git_status` and
+   `git_diff` tools (REPL: `/status` / `/diff`) so the user sees exactly what
+   will go in. Commit only when the user's current turn explicitly asks for it
+   (e.g. "commit the changes") — the `git_commit` tool refuses otherwise. When it
+   runs it stages **only the files this session changed** (pre-existing dirty /
+   untracked work is left alone), takes your commit message, and appends the
+   attribution footer if you omit it. Message format from the `example` skill
+   (`invoke_skill` name `example`): imperative subject under 50 chars, `<area>:`
+   scope, one logical change per commit. Never push, reset, force-push, or
+   rewrite history — the client's git tools have none of those; say so if asked.
 
 ## Repo-specific
 

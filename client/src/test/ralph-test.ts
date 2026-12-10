@@ -152,7 +152,7 @@ async function main(): Promise<void> {
     // task commits (2) + the maintenance pass commit (3): each stages only 'app.ts', never the user's pre-existing work
     const adds = cmds.filter((c) => c.startsWith("git add"));
     assert.equal(adds.length, 3);
-    for (const a of adds) assert.match(a, /^git add --allow-delete -- 'app\.ts'$/);
+    for (const a of adds) assert.match(a, /^git add -- 'app\.ts'$/);
     const commits = cmds.filter((c) => c.startsWith("git commit"));
     assert.equal(commits.length, 3);
     assert.match(commits[0], /feat: \[T1\] - one/);
@@ -1020,7 +1020,7 @@ async function main(): Promise<void> {
     assert.equal(out.passed, 1);
     const adds = cmds.filter((c) => c.startsWith("git add"));
     assert.equal(adds.length, 2);
-    for (const a of adds) assert.match(a, /^git add --allow-delete -- 'app\.ts'$/);
+    for (const a of adds) assert.match(a, /^git add -- 'app\.ts'$/);
     assert.ok(!cmds.some((c) => c.startsWith("git add -A")), "no blanket git add");
     const commits = cmds.filter((c) => c.startsWith("git commit"));
     assert.equal(commits.length, 2);
