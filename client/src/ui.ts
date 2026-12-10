@@ -8,7 +8,7 @@
 // (no TUI lib). `runOneShot` runs a single agent turn for a prompt and exits,
 // used by the `--prompt` flag.
 //
-// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /snapshot  /undo  /schedule add|list|rm  /ralph  /quit /exit /q
+// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /snapshot  /undo  /status /diff /verify  /schedule add|list|rm  /ralph  /quit /exit /q
 
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -103,11 +103,20 @@ import {
   subagentTool,
 } from "./subagent.js";
 import {
+  GIT_TOOL_NAMES,
+  callGitTool,
+  gitSystemBlock,
+  gitDiffText,
+  gitStatusText,
+  gitTools,
+} from "./git.js";
+import {
   checkCommands,
   computeVerificationState,
   isCodingTurn,
   verificationSystemBlock,
   type VerifyEvent,
+  type VerificationState,
 } from "./verify.js";
 
 // ---------------------------------------------------------------------------
@@ -217,6 +226,9 @@ const REPLY_HELP = [
   "  /plan     view the in-chat plan file (.slask-state/plan.md, created for big/planning tasks)",
   "  /snapshot list the files the client has tracked in its undo snapshot",
   "  /undo     revert the client's tracked file changes (restores originals, deletes new files)",
+  "  /status   show the workspace's git status (modified / untracked / deleted)",
+  "  /diff     show the working-tree git diff (--stat summary + full diff)",
+  "  /verify   the last coding turn's Verification (client) state",
   "  /model    switch the active model to a catalog model (/model <provider/id>; bare /model lists them)",
   "  /budget set the per-turn tool cap (/budget <N>; bare shows the current cap)",
   "  /verbose show or hide the tool-call trace (/verbose on|off; bare shows the state)",
@@ -333,6 +345,7 @@ export function parseScheduleCmd(line: string): ScheduleParse | null {
 const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
   "compact", "summarize", "plan", "snapshot", "undo",
+  "status", "diff", "verify",
   "model", "budget", "verbose", "schedule", "ralph",
   "quit", "exit",
 ];
@@ -417,6 +430,12 @@ export interface ChatState {
   /** Show the `▸ tool(args)` trace during a turn; `/verbose off` sets false. Default (undefined) = shown. */
   showTools?: boolean;
   baseDir: string;
+  /**
+   * The verification state computed for the most recent coding turn
+   * (`computeVerificationState`); surfaced by `/verify`. `undefined` until a
+   * turn has been coding-relevant.
+   */
+  lastVerification?: VerificationState;
 }
 
 // Open the OpenAI client, build the MCP tool list, and discover local skills
@@ -523,6 +542,7 @@ export function printBanner(state: ChatState, interactive: boolean): void {
     ...FILE_TOOL_NAMES,
     ...SANDBOX_TOOL_NAMES,
     ...SCHEDULE_TOOL_NAMES,
+    ...GIT_TOOL_NAMES,
     ...ralphTools().map((t) => t.function.name),
     ...state.skills.map((s) => s.name),
   ];
@@ -571,6 +591,26 @@ interface TurnCheckpoint {
   finish?(ok: boolean): Promise<void>;
 }
 
+// Collapse the `▸ tool(args)` trace: file-write payloads (`write_file` `content`,
+// `patch_files` entries) and long tool results would otherwise print entire
+// files to the terminal. Display only — the model keeps the full (budget-capped)
+// result, and `git`/read payloads stay small.
+const ARGS_CAP = 250;
+const RESULT_CAP = 1500;
+function collapseArgs(args: Record<string, unknown>): string {
+  const json = JSON.stringify(args);
+  if (json.length <= ARGS_CAP) return json;
+  return json.slice(0, 128) + "…" + json.slice(-64);
+}
+function collapseResult(text: string): string {
+  if (text.length <= RESULT_CAP) return text;
+  return (
+    text.slice(0, RESULT_CAP / 2) +
+    "\n…(" + (text.length - RESULT_CAP) + " chars elided)\n" +
+    text.slice(-RESULT_CAP / 2)
+  );
+}
+
 // Run a single user turn: push the prompt, drive the agent loop (with tool
 // trace), and return the final answer. Returns null on failure (the error is
 // already printed) so the caller can re-prompt or exit.
@@ -597,6 +637,7 @@ export async function runTurn(
     commandSystemBlock(baseDir) +
     verificationSystemBlock(checks) +
     subagentSystemBlock() +
+    gitSystemBlock() +
     checkpointSystemBlock();
   const tools = restrictToolsForRole([
     ...openaiTools,
@@ -605,6 +646,7 @@ export async function runTurn(
     ...scheduleTools(),
     ...ralphTools(),
     ...commandTools(baseDir),
+    ...gitTools(),
     ...(skills.length > 0 ? [skillTool(skills), runScriptTool(skills)] : []),
     subagentTool(),
   ]);
@@ -629,6 +671,10 @@ export async function runTurn(
     }
     if (RALPH_TOOL_NAMES.includes(name)) {
       return callRalphTool(baseDir, name, args);
+    }
+    if (GIT_TOOL_NAMES.includes(name)) {
+      // `commitAllowed` = the current turn's prompt explicitly asked for a commit.
+      return callGitTool(baseDir, name, args, prompt);
     }
     if (name === "invoke_skill") {
       return invokeSkill(skills, String(args.name), args.file).then(
@@ -664,8 +710,10 @@ export async function runTurn(
     toolEvents.push({ name: rec.name, resultText: rec.resultText });
     if (showToolsEnabled) {
       spinner.stopDown();
-      console.log(color("yellow", `  ▸ ${rec.name}(${JSON.stringify(rec.args)})`));
-      console.log(color("dim", `      ${rec.resultText.replace(/\n/g, "\n      ")}`));
+      console.log(color("yellow", `  ▸ ${rec.name}(${collapseArgs(rec.args)})`));
+      console.log(
+        color("dim", `      ${collapseResult(rec.resultText).replace(/\n/g, "\n      ")}`)
+      );
       spinner.start("thinking…");
     }
   };
@@ -716,8 +764,9 @@ export async function runTurn(
     // without a real zero-exit check after its last edit.
     let finalAnswer = answer;
     if (isCodingTurn(toolEvents)) {
+      state.lastVerification = computeVerificationState(toolEvents);
       finalAnswer =
-        `${answer}\nVerification (client): ${computeVerificationState(toolEvents)}`;
+        `${answer}\nVerification (client): ${state.lastVerification}`;
     }
     history.push({ role: "assistant", content: finalAnswer });
     // Turn completed: clear the checkpoint — nothing left to recover.
@@ -1015,6 +1064,45 @@ export async function startChat({
         for (const f of tracked) {
           const e = snap.entries[f];
           console.log("  " + (e.existedBefore ? "keep   " : "new    ") + relative(cwd, f));
+        }
+        return loop();
+      }
+      // /status — the workspace's git status (which files changed).
+      if (cmd === "/status") {
+        process.stdout.write("\n");
+        const status = await gitStatusText(state.baseDir);
+        console.log(color("green", "  git status:\n"));
+        console.log(status.replace(/\n/g, "  \n").trim());
+        return loop();
+      }
+      // /diff — the working-tree git diff.
+      if (cmd === "/diff") {
+        process.stdout.write("\n");
+        const diff = await gitDiffText(state.baseDir);
+        console.log(color("green", "  git diff:\n"));
+        console.log(diff.replace(/\n/g, "  \n").trim());
+        return loop();
+      }
+      // /verify — the last coding turn's Verification (client) state + the
+      // files the client tracked this session (its undo scope = changed set).
+      if (cmd === "/verify") {
+        process.stdout.write("\n");
+        if (state.lastVerification === undefined) {
+          console.log(
+            color("dim", "  no coding turn yet (run /verify after an edit/check turn).\n")
+          );
+          return loop();
+        }
+        console.log(
+          color("green", "  Verification (client): " + state.lastVerification + "\n")
+        );
+        const snap = await loadSnapshot(state.baseDir);
+        const tracked = Object.keys(snap.entries)
+          .map((p) => relative(state.baseDir, p))
+          .sort();
+        if (tracked.length > 0) {
+          console.log("  tracked files:");
+          for (const f of tracked) console.log("    " + f);
         }
         return loop();
       }

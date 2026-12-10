@@ -305,7 +305,15 @@ slask-agent >
 | /skills   | list local skills (./skills/)                 |
 | /reset    | clear the conversation history                |
 | /compact  | summarize the conversation, reclaiming context|
+| /plan     | view the in-chat plan file (.slask-state/plan.md) |
+| /snapshot | list the files the client tracked for undo    |
+| /undo     | revert the client's tracked file changes      |
+| /status   | show the workspace's git status (changed files)|
+| /diff     | show the working-tree git diff (stat + diff)  |
+| /verify   | the last coding turn's Verification (client) state |
 | /model    | switch the active model: /model <provider/id> |
+| /budget   | set the per-turn tool cap (/budget <N>)       |
+| /verbose  | show or hide the tool-call trace              |
 | /schedule | manage scheduled jobs (`add` / `list` / `rm`) |
 | /ralph    | plan/run Ralph loops (coding or research)     |
 | /quit     | exit the REPL (or /exit, /q, Ctrl+C)          |
@@ -488,6 +496,35 @@ as model-actionable `ERROR calling …` feed-back:
 The tools never touch the parent directory, any upstream directory, or
 neighbouring folders — and since this check is in `src/files.ts`, no prompt
 engineering or model "good behaviour" can weaken it.
+
+## Git (chat)
+
+When the launch directory is a git repo, the agent gets three built-in git
+tools (`src/git.ts`): two read-only review tools and one commit tool.
+
+| Tool         | What it does                                                                          |
+|--------------|---------------------------------------------------------------------------------------|
+| `git_status` | the repo's current status in human-readable porcelain form (modified / new / deleted / staged); read-only |
+| `git_diff`   | the working-tree diff: a `--stat` summary plus the full unified diff; very long diffs are head+tail truncated; read-only |
+| `git_commit` | commit **only the files this session changed**; takes a `message` (imperative subject under 50 chars with an `<area>:` scope, optional ~72-col body) |
+
+- **Commits are gated on an explicit request.** `git_commit` throws a
+  model-actionable error unless the user's current turn explicitly asked for a
+  commit (word-boundary match on "commit"/"commits"/"committed"). The model
+  cannot self-serve a commit — it must finish the work and ask. On an explicit
+  request it stages exactly the files the client changed this session (the undo
+  snapshot ∩ dirty porcelain paths — never a blanket `git add -A`), so pre-existing
+  dirty or untracked user work is left untouched, and appends the attribution
+  footer (`Co-Authored-By: Claude Code <noreply@anthropic.com>`) if the message
+  omits it.
+- **No push, reset, force-push, or history rewrite.** The client's git surface
+  has none of those tools. If the user asks for one, the agent is told it isn't
+  available from the client's git tools (do it yourself, or give a separate
+  explicit instruction).
+- **On demand, from the REPL:** `/status` prints `git status`, `/diff` prints the
+  working-tree diff (`--stat` + unified), and `/verify` prints the last coding
+  turn's Verification (client) state plus the files the client tracked this
+  session (its undo / commit scope).
 
 ## Sandboxed shell (`run_shell`)
 
