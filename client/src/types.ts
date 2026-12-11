@@ -172,6 +172,13 @@ export interface AgentTurnConfig {
    * `SLASK_MAX_TOOL_RESULT_CHARS` env knob; otherwise a small default applies.
    */
   maxResultChars?: number;
+  /**
+   * Optional abort signal (Ctrl+C in the REPL). When it fires, the turn stops
+   * before starting further model/tool calls and the in-flight request is
+   * cancelled via the signal — the completed tool work is kept in the thrown
+   * `AgentTurnError.transcript`.
+   */
+  abort?: AbortSignal;
 }
 
 export interface ToolCallRecord {

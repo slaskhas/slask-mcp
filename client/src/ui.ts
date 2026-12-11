@@ -119,6 +119,7 @@ import {
   type VerifyEvent,
   type VerificationState,
 } from "./verify.js";
+import { logSessionTurn } from "./session-log.js";
 
 // ---------------------------------------------------------------------------
 // colors (tiny dependency-free ANSI helper)
@@ -236,7 +237,8 @@ const REPLY_HELP = [
   "  /profile pick the tool profile for small models (core|research|code|all; bare lists + current)",
   "  /schedule manage scheduled jobs (add/list/rm)",
   "  /ralph    plan/run autonomous Ralph loops (coding or research); /ralph alone for help",
-  "  /quit     (or /exit, /q, or Ctrl+C) leave the REPL",
+  "  /quit     (or /exit, /q) leave the REPL — or press Ctrl+C twice (a turn " +
+  " in flight is aborted on the first press, then the REPL exits on the second)",
   "",
   "Tip: while typing a slash command, press Tab to auto-complete;",
   "press Tab again for the full list of available commands.",
@@ -632,7 +634,13 @@ export async function runTurn(
   prompt: string,
   history: ConversationMessage[],
   spinner: Spinner,
-  opts: { answerOnly?: boolean; checkpoint?: TurnCheckpoint } = {},
+  opts: {
+    answerOnly?: boolean;
+    checkpoint?: TurnCheckpoint;
+    /** Abort signal (Ctrl+C). When it fires, the turn stops and the completed
+     * tool work is preserved in the history. */
+    abort?: AbortSignal;
+  } = {},
 ): Promise<string | null> {
   const { openai, openaiTools, skills, model, baseDir } = state;
   // This repo's actual checks (from its `package.json`), used to (a) name the
@@ -725,11 +733,14 @@ export async function runTurn(
 
   // Collect the turn's tool events (name + result) so we can compute the
   // authoritative `Verification (client):` state, while still printing the
-  // `▸ tool(args)` trace when the user has it enabled.
-  const toolEvents: VerifyEvent[] = [];
+  // `▸ tool(args)` trace when the user has it enabled. The wider shape
+  // (with `args`) is assignable to `VerifyEvent[]` and lets the session log
+  // attribute changed files.
+  const toolEvents: Array<{ name: string; args: Record<string, unknown>; resultText: string }> =
+    [];
   const showToolsEnabled = !opts.answerOnly && state.showTools !== false;
   const onToolCall = (rec: ToolCallRecord) => {
-    toolEvents.push({ name: rec.name, resultText: rec.resultText });
+    toolEvents.push({ name: rec.name, args: rec.args, resultText: rec.resultText });
     if (showToolsEnabled) {
       spinner.stopDown();
       console.log(color("yellow", `  ▸ ${rec.name}(${collapseArgs(rec.args)})`));
@@ -760,6 +771,17 @@ export async function runTurn(
   const { contextChars, maxResultChars } = resolveContextBudget({
     contextWindow: state.contextWindow,
   });
+  // Per-turn tool cap (same precedence as `runAgentTurn`): the REPL's runtime
+  // value wins, then the `SLASK_MAX_TOOL_ITERATIONS` env knob, then the default.
+  const roundsCap =
+    state.maxToolIterations !== undefined &&
+    Number.isInteger(state.maxToolIterations) &&
+    state.maxToolIterations > 0
+      ? state.maxToolIterations
+      : envInt("SLASK_MAX_TOOL_ITERATIONS", MAX_TOOL_ITERATIONS);
+  // This turn's authoritative verification (null until the success path computes
+  // it from the tool events), used by the per-turn status line and log.
+  let turnVerification: VerificationState | null = null;
   try {
     const answer = await runAgentTurn(
       {
@@ -773,6 +795,7 @@ export async function runTurn(
         maxIterations: state.maxToolIterations,
         contextChars,
         maxResultChars,
+        abort: opts.abort,
       },
       history,
       onToolCall,
@@ -786,10 +809,28 @@ export async function runTurn(
     // without a real zero-exit check after its last edit.
     let finalAnswer = answer;
     if (isCodingTurn(toolEvents)) {
-      state.lastVerification = computeVerificationState(toolEvents);
+      turnVerification = computeVerificationState(toolEvents);
+      state.lastVerification = turnVerification;
       finalAnswer =
-        `${answer}\nVerification (client): ${state.lastVerification}`;
+        `${answer}\nVerification (client): ${turnVerification}`;
     }
+    if (!opts.answerOnly) {
+      console.log(
+        color(
+          "dim",
+          `  status · rounds ${toolEvents.length}/${roundsCap} · checks ${
+            turnVerification ?? "not run"
+          }`
+        )
+      );
+    }
+    // Optional audit log (opt-in via SLASK_SESSION_LOG, off by default).
+    await logSessionTurn({
+      prompt,
+      toolEvents,
+      verification: turnVerification,
+      aborted: false,
+    });
     history.push({ role: "assistant", content: finalAnswer });
     // Turn completed: clear the checkpoint — nothing left to recover.
     await opts.checkpoint?.finish?.(true);
@@ -797,6 +838,7 @@ export async function runTurn(
   } catch (err) {
     spinner.stop();
     const reason = err instanceof Error ? err.message : String(err);
+    const aborted = opts.abort?.aborted ?? false;
     const partial = err instanceof AgentTurnError ? err.transcript : null;
     if (partial && partial.length > historyLen) {
       // Keep the work this turn completed (prompt, tool calls, tool results)
@@ -816,7 +858,24 @@ export async function runTurn(
     }
     // Halt mid-turn: keep the checkpoint so a restart resumes in-flight work.
     await opts.checkpoint?.finish?.(false);
-    const msg = color("red", `${reason}\n`);
+    if (!opts.answerOnly) {
+      console.log(
+        color(
+          "dim",
+          `  status · rounds ${toolEvents.length}/${roundsCap} · checks ${
+            turnVerification ?? "not run"
+          }`
+        )
+      );
+    }
+    // Optional audit log (opt-in via SLASK_SESSION_LOG, off by default).
+    await logSessionTurn({
+      prompt,
+      toolEvents,
+      verification: turnVerification,
+      aborted,
+    });
+    const msg = color(aborted ? "yellow" : "red", `${reason}\n`);
     if (opts.answerOnly) console.error(msg);
     else console.log(msg);
     return null;
@@ -965,6 +1024,12 @@ export async function startChat({
   const history: ConversationMessage[] = [];
   let exited = false;
   const cwd = state.baseDir;
+  // Abort the *active* turn on Ctrl+C instead of exiting the REPL. When a turn
+  // is in flight, `activeAbort` holds its controller and `turnInFlight` is true,
+  // so Ctrl+C aborts the turn (returning to the prompt); a second Ctrl+C at the
+  // prompt (no turn in flight) exits via `shutdown()`.
+  let turnInFlight = false;
+  let activeAbort: AbortController | null = null;
 
   // If the process died mid-turn earlier, restore the in-flight transcript.
   // The client owns the checkpoint file; the model just gets a note to resume.
@@ -1420,19 +1485,37 @@ export async function startChat({
       }
 
       // A chat turn: the model picks tools (MCP or local skills) and the agent
-      // loop drives the round to completion.
-      const answer = await runTurn(state, turnInput, history, spinner, {
-        checkpoint: ck,
-      });
-      if (answer === null) return loop(); // error already printed; re-prompt
+      // loop drives the round to completion. A fresh abort controller marks this
+      // turn as in flight so a Ctrl+C aborts it rather than exiting.
+      const abortCtrl = new AbortController();
+      turnInFlight = true;
+      activeAbort = abortCtrl;
+      try {
+        const answer = await runTurn(state, turnInput, history, spinner, {
+          checkpoint: ck,
+          abort: abortCtrl.signal,
+        });
+        if (answer === null) return loop(); // error already printed; re-prompt
 
-      console.log(color("blue", `  ${answer ? answer : "(no response)"}`));
-      console.log(); // blank line between turns
-      loop();
+        console.log(color("blue", `  ${answer ? answer : "(no response)"}`));
+        console.log(); // blank line between turns
+        loop();
+      } finally {
+        turnInFlight = false;
+        activeAbort = null;
+      }
     });
   };
 
-  rl.on("SIGINT", shutdown);
+  rl.on("SIGINT", () => {
+    if (turnInFlight) {
+      // A turn is in flight: abort it (return to the prompt) instead of exiting.
+      activeAbort?.abort();
+      return;
+    }
+    // At the prompt (no turn in flight): exit, as before.
+    shutdown();
+  });
   rl.on("close", shutdown);
   process.stdin.on("end", shutdown);
 

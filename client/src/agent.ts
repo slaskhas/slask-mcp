@@ -288,7 +288,7 @@ export async function runAgentTurn(
   onToolCall?: (record: ToolCallRecord) => void,
   onProgress?: (transcript: ConversationMessage[]) => void | Promise<void>,
 ): Promise<string> {
-  const { openai, model, systemPrompt, tools, callTool, maxTokens: modelCap } = cfg;
+  const { openai, model, systemPrompt, tools, callTool, maxTokens: modelCap, abort } = cfg;
   // Per-turn tool-cap precedence: the caller's runtime value (set by the REPL's
   // `/budget` command) wins, then the `SLASK_MAX_TOOL_ITERATIONS` env knob,
   // then the default. Ralph sets the env knob in each child process.
@@ -321,19 +321,28 @@ export async function runAgentTurn(
     ...requestMessages,
   ];
 
+  // Abort a turn cleanly (Ctrl+C): throw an `AgentTurnError` whose transcript is
+  // the work completed so far, so the REPL preserves completed tool work and a
+  // follow-up "continue" resumes it.
+  const abortTurn = () => {
+    throw new AgentTurnError("turn aborted (Ctrl+C)", messages.slice(1));
+  };
+
   // The tool budget is per-turn by design: every call to runAgentTurn (i.e. each
   // message the REPL answers) gets its own fresh `maxIterations`. No counter is
   // shared across turns, so a budget exhausted on one turn cannot shrink the next
   // — each new message starts with the full budget again.
   try {
     for (let i = 0; i < maxIterations; i++) {
+      if (abort?.aborted) abortTurn();
       messages = pruneMessages(messages, contextChars);
       const res = await openai.chat.completions.create({
         model,
         messages,
         tools,
         max_tokens: maxTokens,
-      });
+      }, abort ? { signal: abort } : undefined);
+      if (abort?.aborted) abortTurn();
       const choice = res.choices?.[0];
       const message = choice?.message;
       if (!message) {
@@ -365,6 +374,7 @@ export async function runAgentTurn(
             args = {};
           }
           let resultText: string;
+          if (abort?.aborted) abortTurn();
           try {
             const result = await callTool(toolName, args);
             resultText = mcpResultToText(result);
@@ -424,6 +434,14 @@ export async function runAgentTurn(
   } catch (err) {
     // Any failure mid-turn (cap, API error, cut-off) carries the work done so
     // far, so the REPL can keep it and a follow-up "continue" has context.
+    if (abort?.aborted) {
+      // A signal fired mid-turn (between calls or inside the network request).
+      // Re-throw a clean `AgentTurnError` from `abortTurn()` verbatim; otherwise
+      // (e.g. an abort thrown by the SDK inside `create`) present the same
+      // clean abort so the REPL distinguishes "interrupted" from a real error.
+      if (err instanceof AgentTurnError) throw err;
+      throw new AgentTurnError("turn aborted (Ctrl+C)", messages.slice(1));
+    }
     if (err instanceof AgentTurnError) throw err;
     const message = err instanceof Error ? err.message : String(err);
     throw new AgentTurnError(message, messages.slice(1), { cause: err });
