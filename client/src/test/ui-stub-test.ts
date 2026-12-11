@@ -1179,6 +1179,100 @@ try {
     console.log("PASS test15 — planning turn writes .slask-state/plan.md; readPlanFile reads it back");
   }
 
+  // ---- Test 16: Ctrl+C abort (pre-fired signal) ----------------------------------
+  //     The REPL hands runAgentTurn a per-turn AbortSignal. A pre-aborted controller
+  //     must stop the turn before its first model call (the loop-top check throws the
+  //     clean AgentTurnError), and runTurn must then return null with the prompt popped
+  //     (back to a clean prompt), print the status line, and — when SLASK_SESSION_LOG
+  //     is set — append one log line with `aborted: true` and the prompt's secret
+  //     redacted (never a raw key). Env is saved/restored so it can't leak to others.
+  {
+    const logPath = join(workDir, "abort-session.log");
+    const ENV = ["SLASK_SESSION_LOG"] as const;
+    const envBefore: Record<string, string | undefined> = {};
+    for (const n of ENV) envBefore[n] = process.env[n];
+    let modelCalls = 0;
+    const { registry } = makeRegistry([mkTool("echo")]);
+    const state = makeState(
+      [mkTool("echo")],
+      registry,
+      {
+        chat: {
+          completions: {
+            async create(): Promise<unknown> {
+              modelCalls++;
+              return choice(
+                { content: "should never be reached on a pre-aborted turn" },
+                "stop"
+              );
+            },
+          },
+        },
+      }
+    );
+    state.maxToolIterations = 5;
+    state.showTools = false;
+    const out = captureStdout();
+    const controller = new AbortController();
+    controller.abort(); // pre-fired: stop before the first model call.
+    const prompt = "Use the key sk_live_abcdef12345678 to call the API.";
+    process.env[ENV[0]] = logPath;
+    const history: ConversationMessage[] = [];
+    try {
+      const answer = await runTurn(
+        state,
+        prompt,
+        history,
+        new Spinner(),
+        { abort: controller.signal }
+      );
+      assert(answer === null, `aborted turn must return null, got ${JSON.stringify(answer)}`);
+      assert(modelCalls === 0, `model consulted on pre-abort: ${modelCalls} call(s)`);
+      // Nothing was completed, so the unprocessed prompt is popped; REPL is at a
+      // clean prompt (no partial work leaked into history).
+      assert(history.length === 0, `history not cleared: ${history.length}`);
+      const stdout = out.text();
+      out.stop();
+      assert(
+        stdout.includes("status · rounds 0/5 · checks not run"),
+        `status line: ${JSON.stringify(stdout)}`
+      );
+      assert(
+        stdout.includes("turn aborted (Ctrl+C)"),
+        `reason line: ${JSON.stringify(stdout)}`
+      );
+      // Optional session log: one line, aborted:true, no tools ran, secret redacted.
+      const logText = (await readFile(logPath, "utf8")).trim().split("\n");
+      const entry = JSON.parse(logText[logText.length - 1]);
+      assert(entry.aborted === true, `log.aborted: ${JSON.stringify(entry.aborted)}`);
+      assert(
+        JSON.stringify(entry.tools) === "[]",
+        `log.tools: ${JSON.stringify(entry.tools)}`
+      );
+      assert(
+        entry.verification === "not run",
+        `log.verification: ${JSON.stringify(entry.verification)}`
+      );
+      assert(
+        !entry.prompt.includes("sk_live_abcdef12345678"),
+        `raw secret in log: ${JSON.stringify(entry.prompt)}`
+      );
+      assert(
+        entry.prompt.includes("<REDACTED:api-key>"),
+        `secret not redacted: ${JSON.stringify(entry.prompt)}`
+      );
+    } finally {
+      for (const n of ENV) {
+        const v = envBefore[n];
+        if (v === undefined) delete process.env[n];
+        else process.env[n as keyof typeof process.env] = v;
+      }
+    }
+    console.log(
+      "PASS test16 — pre-aborted Ctrl+C: stops before the model call, null + status line + redacted log"
+    );
+  }
+
   console.log("\nALL UI STUB TESTS PASSED");
 } finally {
   process.chdir(originalCwd);

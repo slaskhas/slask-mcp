@@ -317,7 +317,7 @@ slask-agent >
 | /verbose  | show or hide the tool-call trace              |
 | /schedule | manage scheduled jobs (`add` / `list` / `rm`) |
 | /ralph    | plan/run Ralph loops (coding or research)     |
-| /quit     | exit the REPL (or /exit, /q, Ctrl+C)          |
+| /quit     | exit the REPL (or /exit, /q); Ctrl+C aborts an in-flight turn, else exits |
 
 ### One-shot prompts
 
@@ -783,6 +783,7 @@ is **off by default** and is a guardrail, **not a sandbox**.
 |                   |     | SLASK_COMMAND_ENABLED | set to `true` to enable chat `run_command` (workspace-level; otherwise use the `.slask/command.enabled` file) |
 |                   |     | SLASK_COMMAND_ALLOW | chat allow-list override, comma-separated bare names (e.g. `git,npm`) |
 |                   |     | SLASK_COMMAND_TIMEOUT_S | chat per-command timeout override, in seconds (default 300) |
+|                   |     | SLASK_SESSION_LOG      | opt-in session log (JSON-lines, size-capped, secrets redacted); `1`/`true` → `.slask-state/session.log`, else a literal path; off by default |
 
 
 ## How the agent loop works
@@ -801,6 +802,8 @@ round-trips per turn):
 A failed tool call (unknown tool, transport error, or a server 4xx/5xx) is returned to
 the model as an `ERROR calling …` message so it can adapt and continue — the session does
 not crash.
+
+**Per-turn status.** Each turn prints `status · rounds <used>/<cap> · checks <passed|failed|not run>` — the tool rounds used against the per-turn cap (`SLASK_MAX_TOOL_ITERATIONS`, default 12) and whether the last coding check passed.
 
 **Context scaling for long sessions.** Before each model call, a turn runs under two
 budgets resolved from the model's `contextWindow` (via `MAX_CONTEXT_TOKENS`, default
