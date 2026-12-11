@@ -34,8 +34,17 @@ findings. Oversized tasks are rejected by `ralph_add_task`/`ralph_create`.
 - Inspect the project first (package.json, Makefile, README) and set `check` to
   the real build + test command, e.g. `npm run build && npm test`. A task only
   passes when `check` exits 0; the loop then commits it.
+- For acceptance criteria that need their own proof, give the task per-criterion
+  `evidence` commands (one named test/command per criterion). Every gate — the
+  aggregate `check` **and** each `evidence` command — must exit 0; on any failure
+  a verifier agent runs and the failure summary (bounded to the first actionable
+  diagnostics) is handed to the next attempt.
 - Add a first task to create/repair the test harness if there is none.
 - UI tasks: include a criterion that can be verified by a command, not by eye.
+- The maintenance phase re-runs `cfg.check` before committing. A failing check
+  blocks the maintenance commit and marks the run as **needs attention** instead of
+  committing; pre-existing dirty files are excluded from every commit, so the run
+  only stages what its tasks touched.
 
 ## Research runs (`mode: research`)
 - Each task is one question. The worker writes `findings/<id>.md`; a separate

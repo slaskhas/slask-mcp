@@ -22,6 +22,7 @@ import {
   reopenTask,
   runReport,
   ralphChildEnv,
+  defaultExec,
   requiredToolsForRole,
   restrictToolsForRole,
   roleMayCall,
@@ -148,7 +149,8 @@ async function main(): Promise<void> {
     assert.equal(out.state, "done");
     assert.equal(out.iterations, 2);
     assert.equal(out.passed, 2);
-    assert.equal(cmds.filter((c) => c === "npm test").length, 2);
+    // 2 task checks + the C1 maintenance re-check (runs cfg.check before the final commit)
+    assert.equal(cmds.filter((c) => c === "npm test").length, 3);
     // task commits (2) + the maintenance pass commit (3): each stages only 'app.ts', never the user's pre-existing work
     const adds = cmds.filter((c) => c.startsWith("git add"));
     assert.equal(adds.length, 3);
@@ -1027,6 +1029,154 @@ async function main(): Promise<void> {
     assert.match(commits[0], /feat: \[T1\] - one/);
     assert.match(commits[1], /final maintenance polish/);
     console.log("PASS test23 — scoped staging: pre-existing dirty file untouched; only task file + maintenance committed");
+    await rm(base, { recursive: true, force: true });
+  }
+
+  // -- test24 (C2): real temp repo — pre-existing dirty work excluded; only the client's file is committed ----
+  {
+    const base = await tmp();
+    const git = (cmd: string): Promise<ExecResult> => defaultExec(cmd, base, 60_000);
+    await git("git init");
+    await git("git config user.email test@example.com");
+    await git("git config user.name Test User");
+    await writeFile(join(base, "README.md"), "# README\n");
+    await git("git add README.md");
+    await git("git commit -m init");
+    // pre-existing dirty work the run must never touch or commit
+    await writeFile(join(base, "README.md"), "# README\nEDITED\n");
+    await writeFile(join(base, "user-work.txt"), "user work\n");
+    await createRun(base, { name: "g", mode: "code", check: "echo check-ok", tasks: [{ title: "one" }] });
+    const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
+      await writeFile(join(base, "app.ts"), "export const app = 1;\n");
+      await asChild(a.env, () => callRalphTool(base, "ralph_complete_task", { summary: "did it" }));
+      return ok();
+    };
+    const out = await runRalph({ base, name: "g", execFn: defaultExec, runAgentFn, log: quiet, autoHandlers: false });
+    assert.equal(out.state, "done");
+    assert.ok(out.passed >= 1, "the task passed");
+    const status = await git("git status --porcelain");
+    assert.ok(status.output.includes("README.md"), "README.md still dirty (user work untouched)");
+    assert.ok(status.output.includes("user-work.txt"), "user-work.txt still dirty (user work untouched)");
+    // git show --name-only --no-patch lists only header+message on this git, never the
+    // names; use git log -1 --name-only (the pattern git-stub-test.ts already uses).
+    const headFiles = (await git("git log -1 --name-only")).output.replace(/\r/g, "").split("\n").filter(Boolean);
+    assert.ok(headFiles.includes("app.ts"), "the client's app.ts is in HEAD");
+    assert.ok(!headFiles.includes("README.md"), "README.md was NOT committed");
+    assert.ok(!headFiles.includes("user-work.txt"), "user-work.txt was NOT committed");
+    console.log("PASS test24 (C2) — real git temp repo: pre-existing dirty work untouched; only the client's file committed");
+    await rm(base, { recursive: true, force: true });
+  }
+
+  // -- test25 (C1): a red maintenance check blocks the maintenance commit and flags the run ----
+  {
+    const base = await tmp();
+    await createRun(base, { name: "b", mode: "code", check: "npm test", tasks: [{ title: "one" }] });
+    const cmds: string[] = [];
+    let gitStatusCalls = 0;
+    let checkRuns = 0;
+    const execFn = async (cmd: string): Promise<ExecResult> => {
+      cmds.push(cmd);
+      if (cmd === "npm test") {
+        checkRuns += 1;
+        // first run = task (green); the maintenance re-run is red -> polish must not be committed.
+        return checkRuns === 1 ? ok("ok") : { code: 1, output: "maintenance failed" };
+      }
+      if (cmd.startsWith("git status")) {
+        gitStatusCalls += 1;
+        return ok(gitStatusCalls === 1 ? " M file.ts\n" : " M file.ts\nM app.ts\n");
+      }
+      return ok();
+    };
+    const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
+      await asChild(a.env, () => callRalphTool(base, "ralph_complete_task", { summary: "did it" }));
+      return ok();
+    };
+    const out = await runRalph({ base, name: "b", execFn, runAgentFn, log: quiet, autoHandlers: false });
+    assert.equal(out.state, "done");
+    assert.equal(out.passed, 1);
+    const commits = cmds.filter((c) => c.startsWith("git commit"));
+    assert.equal(commits.length, 1, "only the task commit — the maintenance commit is blocked");
+    assert.match(commits[0], /feat: \[T1\] - one/);
+    assert.ok((out.message ?? "").includes("needs attention"), "finish message flags the blocked maintenance");
+    const progress = await readFile(join(base, ".slask-ralph/b/progress.txt"), "utf8");
+    assert.ok(progress.includes("maintenance commit blocked"), "progress notes the block");
+    console.log("PASS test25 (C1) — a red maintenance check blocks the maintenance commit and flags the run");
+    await rm(base, { recursive: true, force: true });
+  }
+
+  // -- test26 (C3): code-mode completion requires each per-criterion evidence gate, not just the check ----
+  {
+    const base = await tmp();
+    await createRun(base, { name: "e", mode: "code", check: "true", maxFailures: 2, tasks: [{ title: "bad", evidence: ["false"] }] });
+    const cmds: string[] = [];
+    const prompts: string[] = [];
+    const execFn = async (cmd: string): Promise<ExecResult> => {
+      cmds.push(cmd);
+      if (cmd === "false") return { code: 1, output: "evidence command failed" };
+      if (cmd === "true") return ok("ok");
+      return ok();
+    };
+    const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
+      prompts.push(a.prompt);
+      await asChild(a.env, () => callRalphTool(base, "ralph_complete_task", { summary: "trust me" }));
+      return ok();
+    };
+    const out = await runRalph({ base, name: "e", execFn, runAgentFn, log: quiet, autoHandlers: false });
+    assert.equal(out.state, "stuck");
+    assert.equal(out.iterations, 2);
+    assert.equal(out.passed, 0);
+    assert.ok(cmds.includes("false"), "the per-criterion evidence command was executed");
+    assert.ok(cmds.includes("true"), "the aggregate check was executed");
+    const workerPrompt = prompts[0];
+    assert.ok(workerPrompt.includes("each of these exits 0"), "worker prompt lists the verification gates");
+    assert.ok(workerPrompt.includes("evidence #1"), "worker prompt lists the evidence gate");
+    assert.ok(!cmds.some((c) => c.startsWith("git commit")), "no commit on red");
+    const prd = await loadPrd(base, "e");
+    assert.ok((prd.tasks[0].lastFailure ?? "").includes("false"), "stored failure cites the failing evidence");
+    console.log("PASS test26 (C3) — a task with a failing evidence gate fails even when the aggregate check passes");
+    await rm(base, { recursive: true, force: true });
+  }
+
+  // -- test27 (C4): a failing check's raw output is bounded to its first actionable diagnostics ----
+  {
+    const base = await tmp();
+    const prefix = "FIRST";
+    const suffix = "LAST";
+    const bigOutput = `${prefix}${"A".repeat(49991)}${suffix}`; // ~50KB of failure noise
+    await createRun(base, { name: "bd", mode: "code", check: "check-cmd", maxFailures: 2, tasks: [{ title: "big" }] });
+    const cmds: string[] = [];
+    const prompts: string[] = [];
+    const execFn = async (cmd: string): Promise<ExecResult> => {
+      cmds.push(cmd);
+      if (cmd === "check-cmd") return { code: 1, output: bigOutput };
+      return ok();
+    };
+    const runAgentFn = async (a: AgentRunArgs): Promise<ExecResult> => {
+      prompts.push(a.prompt);
+      await asChild(a.env, () => callRalphTool(base, "ralph_complete_task", { summary: "trust me" }));
+      // the verifier (fresh context) returns a long report to prove the stored reason is capped.
+      return a.prompt.startsWith("You are the VERIFIER") ? { code: 0, output: "V".repeat(20_000) } : ok();
+    };
+    const out = await runRalph({ base, name: "bd", execFn, runAgentFn, log: quiet, autoHandlers: false });
+    assert.equal(out.state, "stuck");
+    const prd = await loadPrd(base, "bd");
+    const fail = prd.tasks[0].lastFailure ?? "";
+    // REASON_MAX (12000) cap: the ~50KB raw output must be reduced to a small,
+    // leading-diagnostic summary before it is stored / handed to the next worker.
+    assert.ok(fail.length <= 12_500, `failure summary bounded (<=12500), got ${fail.length}`);
+    assert.ok(fail.includes(prefix), "summary leads with the first actionable diagnostics");
+    assert.ok(!fail.includes(suffix), "summary drops the far tail of the raw output");
+    assert.ok(!fail.includes(bigOutput), "the full ~50KB raw output is not inlined");
+    const verifyPrompt = prompts.find((p) => p.startsWith("You are the VERIFIER")) ?? "";
+    assert.ok(verifyPrompt.length < 30_000, "verifier got a bounded prompt, not the raw ~50KB log");
+    assert.ok(verifyPrompt.includes(prefix), "verifier saw the leading diagnostics");
+    assert.ok(!verifyPrompt.includes(suffix), "verifier did not see the raw tail");
+    assert.ok(!verifyPrompt.includes(bigOutput), "raw 50KB output not inlined into the verifier prompt");
+    // the retry worker receives the bounded summary, not the raw log
+    const retryWorker = prompts.find((p) => p.includes("A previous attempt")) ?? "";
+    assert.ok(retryWorker.includes(prefix), "retry worker sees the bounded summary");
+    assert.ok(!retryWorker.includes(suffix), "retry worker does not see the raw tail");
+    console.log("PASS test27 (C4) — failing check output bounded to first actionable diagnostics for verifier + retry worker");
     await rm(base, { recursive: true, force: true });
   }
 

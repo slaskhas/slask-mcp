@@ -58,6 +58,8 @@ export interface RalphTask {
   title: string;
   description?: string;
   acceptanceCriteria: string[];
+  /** One verifiable shell command per acceptance criterion (code mode). */
+  evidence?: string[];
   priority: number;
   passes: boolean;
   /** Worker called ralph_complete_task; awaiting the verifier. */
@@ -400,6 +402,8 @@ export interface NewTask {
   title: string;
   description?: string;
   acceptanceCriteria?: string[];
+  /** One verifiable shell command per acceptance criterion (code mode). */
+  evidence?: string[];
   priority?: number;
   passes?: boolean;
   /** Prerequisite task ids that must pass before this task can be picked. */
@@ -414,6 +418,7 @@ function toTask(t: NewTask, index: number): RalphTask {
     title,
     description: t.description?.trim() || undefined,
     acceptanceCriteria: (t.acceptanceCriteria ?? []).map((c) => String(c).trim()).filter(Boolean),
+    evidence: (t.evidence ?? []).map((e) => String(e).trim()).filter(Boolean),
     priority: typeof t.priority === "number" ? t.priority : index + 1,
     passes: t.passes === true,
     dependencies: (t.dependencies ?? []).map((d) => String(d).trim()).filter(Boolean),
@@ -745,13 +750,13 @@ export function verifierPrompt(
   hasSpec = false,
 ): string {
   return [
-    "You are the VERIFIER in a Ralph coding loop. Your job is to analyze why a task's verification command failed and provide a structured bug report for the worker.",
+    "You are the VERIFIER in a Ralph coding loop. Your job is to analyze why a task's verification failed (a run-level check and/or per-criterion evidence commands) and provide a structured bug report for the worker.",
     specLine(relDir, hasSpec),
     `Task ${task.id} — ${task.title}`,
     task.description ?? "",
     "Acceptance criteria:",
     criteriaText(task),
-    `The verification command failed with the following output:\n---\n${failureOutput}\n---`,
+    `Verification failed. Below is each failed gate's output, bounded to its first actionable diagnostics (the full logs are under ${relDir}/iterations/ if you need more):\n---\n${failureOutput}\n---`,
     "Analyze the failure. Identify exactly which acceptance criterion is not met and why. Look for stack traces, lint errors, or logic failures.",
     "Your response must be a concise 'Bug Report' for the worker. Focus on:",
     "1. What exactly failed (the symptom).",
@@ -804,12 +809,17 @@ export function workerPrompt(
   const retry = task.lastFailure
     ? ["", `A previous attempt at this task FAILED verification:\n${task.lastFailure}\nFix that this time.`]
     : [];
+  // code-mode verification gates: the run check (if set) plus one evidence command per criterion.
+  const verifyGates = [
+    ...(cfg.check ? [`check \`${cfg.check}\``] : []),
+    ...(task.evidence ?? []).map((e, i) => `evidence #${i + 1}: \`${e}\``),
+  ];
   const body =
     prd.mode === "code"
       ? [
           "2. Implement ONLY this task, with small focused changes that follow the existing code conventions.",
-          cfg.check
-            ? `3. Verify with run_command — the loop will run \`${cfg.check}\` and the task only counts if it exits 0. Run its parts yourself (one command per call, no shell operators) and fix failures.`
+          verifyGates.length
+            ? `3. Verify with run_command — the task only passes if each of these exits 0: ${verifyGates.join("; ")}. Run each yourself (one command per call, no shell operators) and fix failures.`
             : "3. Verify your work with run_command (build/tests) where the project has them.",
           "4. Record reusable learnings (patterns, gotchas, how to run things) with ralph_note. Prefix the note with one of: [pattern], [decision], [gotcha], [infrastructure] (e.g. [pattern] Use atomic writes for files).",
           "5. When — and only when — the work is done, call ralph_complete_task with a short summary. Do NOT edit prd.json and do NOT commit: the loop verifies and commits.",
@@ -979,6 +989,33 @@ export function tail(s: string, n = 1500): string {
 
 export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** First `limit` chars of a failure output — the first actionable diagnostics, not the tail. */
+function firstDiagnostics(raw: string, limit = 2000): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  return s.length > limit ? s.slice(0, limit) + "\n… [truncated]" : s;
+}
+
+/** Hard cap on a stored failure reason so one blow-up can't flood the next worker's context. */
+const REASON_MAX = 12000;
+
+/** Bounded failure report: each failed gate's first diagnostics plus an optional verifier report. */
+function buildFailureReason(digest: string, verifierReport: string): string {
+  const v = (verifierReport ?? "").trim();
+  let r = digest + (v ? `\n\nVERIFIER REPORT:\n${v}` : "");
+  if (r.length > REASON_MAX) r = r.slice(0, REASON_MAX - 12) + "\n…[truncated]";
+  return r;
+}
+
+/** The verifier's bounded input: one failed gate per block, each trimmed to its first diagnostics. */
+function failureDigest(gates: Array<{ label: string; code: number; output: string }>): string {
+  const failed = gates.filter((g) => g.code !== 0);
+  if (failed.length === 0) return "";
+  return failed
+    .map((g) => `--- ${g.label} (exit ${g.code}):\n${firstDiagnostics(g.output)}`)
+    .join("\n\n");
 }
 
 export const defaultExec = (cmd: string, cwd: string, timeoutMs: number): Promise<ExecResult> =>
@@ -1174,6 +1211,10 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
   let iteration = 0;
   let attempt = 0;
   let attemptTask = "";
+  // Maintenance check gate: a red maintenance check blocks the final commit and
+  // flags the otherwise-passing run as needing attention.
+  let maintenanceBlocked = false;
+  let maintenanceCheckNote = "";
   const finish = async (state: RalphState, message?: string): Promise<RalphOutcome> => {
     const prd = await loadPrd(base, name);
     await writeStatus(base, name, { state, iteration, message });
@@ -1229,8 +1270,25 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
           if (m.code === 0) {
             log(`  ✓ Maintenance complete.`);
             await appendProgress(base, name, `\n## ${new Date().toISOString()} — Maintenance: COMPLETED\n${m.output}`);
-            // Final commit for the maintenance pass (scoped: only files this run changed)
-            if (cfg.commit) {
+            // Gate the maintenance commit on the same check that gates each task:
+            // never commit a polish pass whose code still fails its own verifier.
+            let gatePassed = true;
+            if (cfg.check) {
+              log(`  verifying maintenance: ${cfg.check}`);
+              const mc = await exec(cfg.check, base, cfg.timeoutS * 1000);
+              if (mc.code !== 0) {
+                gatePassed = false;
+                maintenanceBlocked = true;
+                maintenanceCheckNote = `check \`${cfg.check}\` failed (exit ${mc.code})`;
+                log(`  ⚠ ${maintenanceCheckNote}; blocking the maintenance commit — run needs attention`);
+                await appendProgress(
+                  base,
+                  name,
+                  `\n## ${new Date().toISOString()} — Maintenance check FAILED (exit ${mc.code}) — maintenance commit blocked; run needs attention\n`,
+                );
+              }
+            }
+            if (gatePassed && cfg.commit) {
               await commitScoped(exec, base, (await taskFilesForCommit(exec, base, new Set(baseline))) ?? [], "refactor: final maintenance polish");
             }
           } else {
@@ -1301,27 +1359,34 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
           reason += ` (automatic split failed: ${sr.reason})`;
         }
       } else if (after.mode === "code") {
+        // Every verification gate must exit 0: the run-level check (if set) plus
+        // one per-acceptance-criterion evidence command. No gates → pass
+        // (back-compat with runs that only have a check, or none at all).
+        const gates: Array<{ label: string; code: number; output: string }> = [];
         if (cfg.check) {
           log(`  verifying: ${cfg.check}`);
           const c = await exec(cfg.check, base, cfg.timeoutS * 1000);
-          ok = c.code === 0;
-          if (!ok) {
-            // Improvement: Use Verifier Agent to analyze the failure
-            log(`  ⚠ verification failed, running verifier agent...`);
-            const vRes = await runAgent({
-              prompt: verifierPrompt(after, t, c.output, relDir, hasSpec),
-              env: childEnv("worker", t, workerModel.contextWindow), // Use worker-like env
-              timeoutMs: cfg.timeoutS * 1000,
-              logFile: join(dir, "iterations", `${nn}-verify.log`),
-              modelId: workerModel.selection,
-            });
-            const vText = typeof (vRes as any)?.output === "string" ? (vRes as any).output : "";
-            reason =
-              `check \`${cfg.check}\` failed (exit ${c.code}):\n\nVERIFIER REPORT:\n${vText || "(empty)"}` +
-              `\n\nRAW CHECK OUTPUT:\n${c.output}`;
-          }
-        } else {
-          ok = true;
+          gates.push({ label: cfg.check, code: c.code, output: c.output });
+        }
+        for (const e of t.evidence ?? []) {
+          const c = await exec(e, base, cfg.timeoutS * 1000);
+          gates.push({ label: `evidence: ${e}`, code: c.code, output: c.output });
+        }
+        ok = gates.every((g) => g.code === 0);
+        if (!ok) {
+          // Verifier + stored reason get bounded, first-diagnostics-first output
+          // (C4): a single blow-up can't drown the next worker's context.
+          log(`  ⚠ verification failed, running verifier agent...`);
+          const digest = failureDigest(gates);
+          const vRes = await runAgent({
+            prompt: verifierPrompt(after, t, digest, relDir, hasSpec),
+            env: childEnv("worker", t, workerModel.contextWindow), // Use worker-like env
+            timeoutMs: cfg.timeoutS * 1000,
+            logFile: join(dir, "iterations", `${nn}-verify.log`),
+            modelId: workerModel.selection,
+          });
+          const vText = typeof (vRes as any)?.output === "string" ? (vRes as any).output : "";
+          reason = buildFailureReason(digest, vText);
         }
       } else {
         log("  verifying: checker pass");
@@ -1386,7 +1451,14 @@ export async function runRalph(opts: RunRalphOptions): Promise<RalphOutcome> {
       await synthesize(base, name, cfg, done, runAgent, reportModel.contextWindow, reportModel.selection);
       current = null;
     }
-    return await finish("done", done.mode === "research" ? `report: ${outDir}/report.md` : undefined);
+    return await finish(
+      "done",
+      done.mode === "research"
+        ? `report: ${outDir}/report.md`
+        : maintenanceBlocked
+          ? `⚠ needs attention: ${maintenanceCheckNote}; maintenance commit blocked`
+          : undefined
+    );
   } finally {
     if (opts.autoHandlers ?? true) {
       process.off("SIGINT", onSig);
@@ -1587,6 +1659,12 @@ const taskSchema = {
     title: { type: "string" },
     description: { type: "string" },
     acceptanceCriteria: { type: "array", items: { type: "string" }, description: "concrete, verifiable criteria" },
+    evidence: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "code mode: one verifiable shell command per acceptance criterion (each must exit 0)",
+    },
     dependencies: { type: "array", items: { type: "string" }, description: "prerequisite task ids that must pass first" },
   },
   required: ["title"],
@@ -1710,6 +1788,7 @@ export async function callRalphTool(
         title: str(args.title),
         description: str(args.description) || undefined,
         acceptanceCriteria: Array.isArray(args.acceptanceCriteria) ? (args.acceptanceCriteria as string[]) : [],
+        evidence: Array.isArray(args.evidence) ? (args.evidence as string[]) : [],
       };
       assertGranular((await loadPrd(base, run)).mode, [nt], await loadConfig(base, run).catch(() => ({})));
       const t = await addTask(base, run, nt);
