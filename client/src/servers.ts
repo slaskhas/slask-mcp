@@ -171,7 +171,10 @@ function validateServer(s: unknown, i: number): ServerSpec {
     if (!o || typeof o !== "object" || Array.isArray(o)) {
       throw new Error(`servers[${i}].oauth must be true or an object`);
     }
-    const { callbackPort, scope } = o as Record<string, unknown>;
+    const { callbackPort, scope, clientId } = o as Record<string, unknown>;
+    if (clientId !== undefined && (typeof clientId !== "string" || clientId.trim() === "")) {
+      throw new Error(`servers[${i}].oauth.clientId must be a non-empty string`);
+    }
     if (
       callbackPort !== undefined &&
       (typeof callbackPort !== "number" ||
@@ -189,7 +192,11 @@ function validateServer(s: unknown, i: number): ServerSpec {
       kind: "http",
       url,
       token: null,
-      oauth: { callbackPort: callbackPort as number | undefined, scope: scope as string | undefined },
+      oauth: {
+        callbackPort: callbackPort as number | undefined,
+        scope: scope as string | undefined,
+        clientId: clientId as string | undefined,
+      },
     };
   } else if (type === "stdio") {
     if (!command || typeof command !== "string" || command.trim() === "") {

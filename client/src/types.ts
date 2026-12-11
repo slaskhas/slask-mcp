@@ -23,7 +23,7 @@ export interface HttpSpec {
    * OAuth 2.1 sign-in (authorization code + PKCE, dynamic client registration).
    * Mutually exclusive with `token`. Present = OAuth enabled.
    */
-  oauth?: { callbackPort?: number; scope?: string };
+  oauth?: { callbackPort?: number; scope?: string; clientId?: string };
 }
 
 /** A stdio (spawned-process) server. */

@@ -43,13 +43,21 @@ export class FileOAuthProvider implements OAuthClientProvider {
   readonly callbackPort: number;
   private readonly file: string;
   private readonly scope?: string;
+  private readonly clientId?: string;
   private expectedState: string | null = null;
   /** Set by `redirectToAuthorization`; the connect loop awaits the callback. */
   authorizationUrl: URL | null = null;
 
-  constructor(opts: { serverName: string; callbackPort?: number; scope?: string; dir?: string }) {
+  constructor(opts: {
+    serverName: string;
+    callbackPort?: number;
+    scope?: string;
+    clientId?: string;
+    dir?: string;
+  }) {
     this.callbackPort = opts.callbackPort ?? DEFAULT_CALLBACK_PORT;
     this.scope = opts.scope;
+    this.clientId = opts.clientId;
     this.file = join(opts.dir ?? OAUTH_DIR, `${encodeURIComponent(opts.serverName)}.json`);
   }
 
@@ -79,6 +87,8 @@ export class FileOAuthProvider implements OAuthClientProvider {
   }
 
   clientInformation() {
+    // A configured clientId (e.g. a Cognito app client) skips dynamic registration.
+    if (this.clientId) return Promise.resolve({ client_id: this.clientId });
     return this.read().then((s) => s.clientInformation);
   }
   saveClientInformation(info: StoredOAuthClientInformation) {

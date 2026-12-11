@@ -131,7 +131,7 @@ started:
 | `type`         | http or stdio  | http or stdio   | connection kind                                                   |
 | `url`          | required (http)| ignored         | full endpoint including `/mcp`                                    |
 | `token`        | optional (http)| ignored         | bearer token; sent as `Authorization: Bearer ...`                 |
-| `oauth`        | optional (http)| ignored         | `true` or `{ "callbackPort": 8976, "scope": "..." }`; browser sign-in (see below). Not combinable with `token` |
+| `oauth`        | optional (http)| ignored         | `true` or `{ "callbackPort": 8976, "scope": "...", "clientId": "..." }`; browser sign-in (see below). Not combinable with `token` |
 | `command`      | ignored        | required (stdio)| executable path to run as the server process                      |
 | `args`         | ignored        | optional (stdio)| command-line arguments passed to the process                      |
 | `env`          | ignored        | optional (stdio)| extra environment variables for the process                       |
@@ -153,6 +153,8 @@ audience-bound token, refresh):
 ```json
 { "name": "jira", "type": "http", "url": "https://mcp.atlassian.com/v2/mcp", "oauth": true }
 ```
+
+**Pre-registered clients (e.g. AWS Cognito).** Servers that don't support dynamic client registration (Cognito has none) need a client ID you created up front: a public app client (no secret) with authorization code + PKCE, callback URL `http://localhost:8976/callback`. Set it with `"oauth": { "clientId": "<app-client-id>", "scope": "..." }`; the client then skips registration.
 
 The first connect opens your browser for sign-in and consent (the URL is also printed on
 stderr), then receives the redirect on `http://localhost:8976/callback` (change with

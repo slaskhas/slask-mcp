@@ -342,6 +342,20 @@ const registry = makeRegistry([weather, calendar]);
     JSON.stringify({ servers: [{ name: "j", type: "http", url: "http://x/mcp", oauth: { callbackPort: 0 } }] }),
   );
   assert(/callbackPort/.test(await thrown(() => loadConfigServers({ flag: badPort }))));
+
+  const withClient = await writeFileIn(
+    "oauth-client.json",
+    JSON.stringify({
+      servers: [{ name: "cog", type: "http", url: "http://x/mcp", oauth: { clientId: "abc123" } }],
+    }),
+  );
+  const cog = (await loadConfigServers({ flag: withClient }))[0];
+  assert(cog.kind === "http" && cog.oauth?.clientId === "abc123", "oauth clientId not kept");
+  const badClient = await writeFileIn(
+    "oauth-client-bad.json",
+    JSON.stringify({ servers: [{ name: "j", type: "http", url: "http://x/mcp", oauth: { clientId: "" } }] }),
+  );
+  assert(/clientId/.test(await thrown(() => loadConfigServers({ flag: badClient }))));
   console.log("PASS test10 — oauth config validation");
 }
 
