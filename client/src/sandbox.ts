@@ -27,7 +27,7 @@ export const SANDBOX_TOOL_NAMES: string[] = ["run_shell"];
 export const DEFAULT_SANDBOX_IMAGE = "slask-sandbox:latest";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
-const MAX_OUTPUT_CHARS = 100_000;
+export const MAX_OUTPUT_CHARS = 100_000;
 const CONTAINER_WORKSPACE = "/workspace";
 
 export interface SandboxConfig {
@@ -197,7 +197,7 @@ export function buildDockerArgs(opts: {
   ];
 }
 
-function cap(s: string, max: number): string {
+export function cap(s: string, max: number): string {
   if (s.length <= max) return s;
   return s.slice(0, max) + `\n… [output truncated: ${s.length - max} chars dropped]`;
 }
@@ -433,6 +433,11 @@ export async function callSandboxTool(
     },
     deps,
   );
+  return formatShellResult(r);
+}
+
+/** Model-facing text for a finished shell command (shared with the host runner). */
+export function formatShellResult(r: SandboxRunResult): CallToolResult {
   let text = `exit code: ${r.exitCode}`;
   if (r.timedOut) text += " (timed out)";
   const stdout = r.stdout.trimEnd();
