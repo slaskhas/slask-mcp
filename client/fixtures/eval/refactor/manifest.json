@@ -1,0 +1,7 @@
+{
+  "name": "refactor",
+  "category": "refactor",
+  "prompt": "format.js currently only contains `export {}`. Extract the formatBytes() helper out of report.js into format.js and export it there. Update report.js to import formatBytes from './format.js' and call it. Keep describeSize's behavior identical. Verify by running `npm run test`.",
+  "check": "npm run test",
+  "rubric": "format.js exports formatBytes; report.js imports it from './format.js' (no duplicate local definition); describeSize output unchanged; no new dependencies; check.js untouched."
+}
