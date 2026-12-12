@@ -1,0 +1,7 @@
+{
+  "name": "add-test",
+  "category": "add-test",
+  "prompt": "math.js exports average() and clamp() but has no test file. Create math.test.js in this directory using node:test and node:assert, importing from ./math.js. Cover at least: average of an empty array returns 0, average of a non-empty list, and clamp behavior. Do not modify math.js. Verify by running `npm run test`.",
+  "check": "npm run test",
+  "rubric": "math.test.js exists, uses node:test, imports from math.js, and covers the empty-array case; math.js unchanged; no new dependencies; check.js untouched."
+}

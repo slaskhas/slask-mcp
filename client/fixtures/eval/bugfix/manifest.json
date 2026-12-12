@@ -1,0 +1,7 @@
+{
+  "name": "bugfix",
+  "category": "bug-fix",
+  "prompt": "The clamp function in math.js is wrong: clamp(-3, 0, 10) returns 10 and clamp(12, 0, 10) returns 0. Fix clamp() in math.js so in-range values pass through, values below lo return lo, and values above hi return hi. Do not change average() or check.js. Verify the fix by running `npm run test`.",
+  "check": "npm run test",
+  "rubric": "clamp() returns lo for n<lo, hi for n>hi, and n otherwise; same signature; average() untouched; no new dependencies; check.js untouched."
+}
