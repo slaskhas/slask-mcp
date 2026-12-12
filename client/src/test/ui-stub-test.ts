@@ -584,7 +584,7 @@ try {
 
     const allTop = [
       "help", "tools", "skills", "reset", "clear",
-      "compact", "summarize", "plan", "snapshot", "undo", "status", "diff", "verify", "model", "budget", "verbose", "profile", "schedule", "ralph",
+      "compact", "summarize", "plan", "snapshot", "undo", "status", "diff", "verify", "model", "budget", "verbose", "profile", "sandbox", "schedule", "ralph",
       "quit", "exit",
     ];
     const scheduleSubs = ["add", "list", "rm"];

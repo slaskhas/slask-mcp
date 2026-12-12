@@ -32,6 +32,13 @@ import {
 import { planningSystemBlock, readPlanFile, resolveContextBudget, sessionStateBlock } from "./context.js";
 import { listModelSelections, resolveModel } from "./models.js";
 import { PASTE_OFF, PASTE_ON, PasteBuffer, installPasteGuard } from "./paste.js";
+import {
+  callHostShellTool,
+  hostShellSystemBlock,
+  hostShellTool,
+  resolveFolders,
+  type ConfirmFn,
+} from "./hostshell.js";
 import { saveState } from "./state.js";
 import { PROFILE_NAMES, filterToolsByProfile, type ToolProfile } from "./profiles.js";
 import {
@@ -236,6 +243,7 @@ const REPLY_HELP = [
   "  /budget set the per-turn tool cap (/budget <N>; bare shows the current cap)",
   "  /verbose show or hide the tool-call trace (/verbose on|off; bare shows the state)",
   "  /profile pick the tool profile for small models (core|research|code|all; bare lists + current)",
+  "  /sandbox  run_shell in Docker (on, default) or on this machine (off: asks before each command, in the given folders)",
   "  /schedule manage scheduled jobs (add/list/rm)",
   "  /ralph    plan/run autonomous Ralph loops (coding or research); /ralph alone for help",
   "  /quit     (or /exit, /q) leave the REPL — or press Ctrl+C twice (a turn " +
@@ -351,7 +359,7 @@ const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
   "compact", "summarize", "plan", "snapshot", "undo",
   "status", "diff", "verify",
-  "model", "budget", "verbose", "profile", "schedule", "ralph",
+  "model", "budget", "verbose", "profile", "sandbox", "schedule", "ralph",
   "quit", "exit",
 ];
 // Kept in sync with parseScheduleCmd (below) and the /schedule help text.
@@ -393,6 +401,9 @@ export function slashCompletions(
     completeOn = last;
   } else if (lowerFirst === "/profile") {
     candidates = PROFILE_NAMES;
+    completeOn = last;
+  } else if (lowerFirst === "/sandbox") {
+    candidates = ["on", "off"];
     completeOn = last;
   } else {
     return [[], ""];
@@ -450,6 +461,11 @@ export interface ChatState {
    * = no filtering (the current default).
    */
   toolProfile?: ToolProfile;
+  /**
+   * Designated folders when the sandbox is off (`/sandbox off`); `undefined` =
+   * sandbox on (Docker). Not persisted: each launch starts with the sandbox on.
+   */
+  sandboxOff?: string[];
 }
 
 // Open the OpenAI client, build the MCP tool list, and discover local skills
@@ -644,6 +660,8 @@ export async function runTurn(
     /** Optional hook fired before each tool round is recorded — lets callers
      * observe every tool call (name + result) without touching the UI. */
     onToolCall?: (rec: ToolCallRecord) => void;
+    /** Asks the user to approve a host shell command (sandbox off). Absent = refuse. */
+    confirmShell?: ConfirmFn;
   } = {},
 ): Promise<string | null> {
   const { openai, openaiTools, skills, model, baseDir } = state;
@@ -656,7 +674,7 @@ export async function runTurn(
     planningSystemBlock() +
     skillSystemBlock(skills) +
     fileSystemBlock() +
-    sandboxSystemBlock() +
+    (state.sandboxOff ? hostShellSystemBlock(state.sandboxOff) : sandboxSystemBlock()) +
     scheduleSystemBlock() +
     ralphSystemBlock() +
     commandSystemBlock(baseDir) +
@@ -667,7 +685,7 @@ export async function runTurn(
   const allTools = restrictToolsForRole([
     ...openaiTools,
     ...fileTools(),
-    sandboxTool(),
+    state.sandboxOff ? hostShellTool(state.sandboxOff) : sandboxTool(),
     ...scheduleTools(),
     ...ralphTools(),
     ...commandTools(baseDir),
@@ -695,7 +713,9 @@ export async function runTurn(
       return callFileTool(baseDir, name, guardFileCall(baseDir, name, args));
     }
     if (SANDBOX_TOOL_NAMES.includes(name)) {
-      return callSandboxTool(baseDir, name, args);
+      return state.sandboxOff
+        ? callHostShellTool(state.sandboxOff, baseDir, args, opts.confirmShell)
+        : callSandboxTool(baseDir, name, args);
     }
     if (SCHEDULE_TOOL_NAMES.includes(name)) {
       return callScheduleTool(name, args);
@@ -1032,6 +1052,16 @@ export async function startChat({
     installPasteGuard(process.stdin, rl, pastes);
   }
   const spinner = new Spinner();
+  // y/N prompt for host shell commands (sandbox off); pauses the spinner while asking.
+  const confirmShell: ConfirmFn = (question) => {
+    spinner.stopDown();
+    return new Promise((resolve) =>
+      rl.question(question, (answer) => {
+        spinner.start("thinking…");
+        resolve(/^y(es)?$/i.test(answer.trim()));
+      }),
+    );
+  };
   const history: ConversationMessage[] = [];
   let exited = false;
   const cwd = state.baseDir;
@@ -1411,6 +1441,34 @@ export async function startChat({
         console.log(color("green", `  tool trace is ${state.showTools === false ? "off — only answers are shown" : "on"}.`));
         return loop();
       }
+      // /sandbox — run_shell in Docker (on, default) or on the host (off): each
+      // command is confirmed first and runs only in the designated folders.
+      //   /sandbox             show the current mode
+      //   /sandbox on          Docker sandbox
+      //   /sandbox off [dir…]  host shell in dir(s) (default: the launch directory)
+      if (parts.length > 0 && parts[0].toLowerCase() === "/sandbox") {
+        process.stdout.write("\n");
+        const arg = (parts[1] ?? "").toLowerCase();
+        if (arg === "on") {
+          state.sandboxOff = undefined;
+        } else if (arg === "off") {
+          try {
+            state.sandboxOff = await resolveFolders(state.baseDir, parts.slice(2));
+          } catch (e) {
+            console.log(color("yellow", `  ${e instanceof Error ? e.message : String(e)}`));
+            return loop();
+          }
+        } else if (arg !== "") {
+          console.log(color("yellow", "  usage: /sandbox on | off [dir...]"));
+          return loop();
+        }
+        console.log(
+          state.sandboxOff
+            ? color("yellow", `  sandbox is OFF — run_shell runs on this machine, asks before each command, in: ${state.sandboxOff.join(", ")}`)
+            : color("green", "  sandbox is on — run_shell runs in the Docker sandbox."),
+        );
+        return loop();
+      }
       // /profile — pick the tool profile for this session. It trims the *local*
       // tool list handed to the model so small models don't pay for irrelevant
       // schemas (MCP tools always pass through). `undefined` (default) / `all`
@@ -1506,6 +1564,7 @@ export async function startChat({
         const answer = await runTurn(state, turnInput, history, spinner, {
           checkpoint: ck,
           abort: abortCtrl.signal,
+          confirmShell,
         });
         if (answer === null) return loop(); // error already printed; re-prompt
 
