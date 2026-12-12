@@ -769,6 +769,38 @@ is **off by default** and is a guardrail, **not a sandbox**.
   `run_command` returns a model-actionable error that tells the model how to enable it
   and explicitly says **not** to claim a check passed until one actually runs.
 
+## Coding-quality evaluation loop
+
+The client already prints an authoritative `Verification (client):` footer, computed from
+the *actual* `run_command`/`run_shell` exit codes and edit-vs-check ordering. The
+evaluation loop turns that trust into a **measurement**: it drives the real agent turn
+over small, self-contained coding fixtures and reports facts — check pass rate, tool
+calls (per tool), the model's own `Verification:` claim vs. the client's measured state,
+diff scope, and wall time. A **false success** is the case that matters for safer
+autonomy: the model says `passed` but the client's state doesn't back it (no check ran,
+or the check failed).
+
+**Fixtures** (`fixtures/eval/`) — three tasks, each with an executable check (`npm run test`):
+
+- `bugfix` — fix a broken `clamp()` in a small math module;
+- `refactor` — move a helper into a new module and update its importer (multi-file);
+- `add-test` — add a test for existing code.
+
+**Commands.**
+
+```
+npm run test:eval     # offline, deterministic stub (scripted model); part of `npm test`
+npm run eval:real     # live model, opt-in; needs OPENAI_API_KEY (MODEL / API_BASE env)
+```
+
+- `npm run test:eval` runs the three honest runs plus two regressions (check not run;
+  check failed) against a scripted fake model. It is in `test:all` / `npm test` and never
+  touches an API.
+- `npm run eval:real` drives the three fixtures with a real model (default
+  `gpt-4o-mini`, override with `MODEL` / `OPENAI_MODEL`), prints a per-fixture table,
+  writes `.slask-state/eval-report.json`, and exits non-zero if any false success is
+  seen. It is *not* in `test:all` — it costs API credits and needs a key.
+
 ## Options & environment
 
 | Command           | Flag| Env var        | Description                                                                                                 |

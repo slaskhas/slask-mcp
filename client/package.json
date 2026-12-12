@@ -4,7 +4,7 @@
   "description": "CLI client for the slask-mcp server (streamable HTTP transport)",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=26"
   },
   "bin": {
     "slask-client": "./dist/cli.js"
@@ -33,11 +33,13 @@
     "test:verify": "node dist/test/verify-stub-test.js",
     "test:git": "node dist/test/git-stub-test.js",
     "test:long": "node dist/test/long-session-stub-test.js",
-    "test:all":"node dist/test/skills-stub-test.js && node dist/test/cli-parse-test.js && node dist/test/servers-test.js && node dist/test/client-helpers-test.js && node dist/test/agent-edges-test.js && node dist/test/env-test.js && node dist/test/ui-stub-test.js && node dist/test/models-test.js && node dist/test/files-stub-test.js && node dist/test/sandbox-stub-test.js && node dist/test/schedule-test.js && node dist/test/ralph-test.js && node dist/test/state-test.js && node dist/test/checkpoint-test.js && node dist/test/snapshot-stub-test.js && node dist/test/git-stub-test.js && node dist/test/subagent-test.js && node dist/test/context-test.js && node dist/test/command-stub-test.js && node dist/test/verify-stub-test.js && node dist/test/long-session-stub-test.js",
+    "test:eval": "node dist/test/eval-stub-test.js",
+    "test:all":"node dist/test/skills-stub-test.js && node dist/test/cli-parse-test.js && node dist/test/servers-test.js && node dist/test/client-helpers-test.js && node dist/test/agent-edges-test.js && node dist/test/env-test.js && node dist/test/ui-stub-test.js && node dist/test/models-test.js && node dist/test/files-stub-test.js && node dist/test/sandbox-stub-test.js && node dist/test/schedule-test.js && node dist/test/ralph-test.js && node dist/test/state-test.js && node dist/test/checkpoint-test.js && node dist/test/snapshot-stub-test.js && node dist/test/git-stub-test.js && node dist/test/subagent-test.js && node dist/test/context-test.js && node dist/test/command-stub-test.js && node dist/test/verify-stub-test.js && node dist/test/long-session-stub-test.js && node dist/test/eval-stub-test.js",
     "test:sandbox": "node dist/test/sandbox-stub-test.js",
     "sandbox:build": "docker build -t slask-sandbox:latest docker/sandbox",
     "clean": "rm -rf dist",
-    "test:ralph": "node dist/test/ralph-test.js"
+    "test:ralph": "node dist/test/ralph-test.js",
+    "eval:real": "npm run build && node dist/eval-bench.js"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "^2.2.0",

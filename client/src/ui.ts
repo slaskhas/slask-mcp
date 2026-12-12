@@ -640,6 +640,9 @@ export async function runTurn(
     /** Abort signal (Ctrl+C). When it fires, the turn stops and the completed
      * tool work is preserved in the history. */
     abort?: AbortSignal;
+    /** Optional hook fired before each tool round is recorded — lets callers
+     * observe every tool call (name + result) without touching the UI. */
+    onToolCall?: (rec: ToolCallRecord) => void;
   } = {},
 ): Promise<string | null> {
   const { openai, openaiTools, skills, model, baseDir } = state;
@@ -740,6 +743,7 @@ export async function runTurn(
     [];
   const showToolsEnabled = !opts.answerOnly && state.showTools !== false;
   const onToolCall = (rec: ToolCallRecord) => {
+    opts.onToolCall?.(rec);
     toolEvents.push({ name: rec.name, args: rec.args, resultText: rec.resultText });
     if (showToolsEnabled) {
       spinner.stopDown();
