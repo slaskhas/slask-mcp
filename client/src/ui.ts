@@ -31,6 +31,7 @@ import {
 } from "./agent.js";
 import { planningSystemBlock, readPlanFile, resolveContextBudget, sessionStateBlock } from "./context.js";
 import { listModelSelections, resolveModel } from "./models.js";
+import { PASTE_OFF, PASTE_ON, PasteBuffer, installPasteGuard } from "./paste.js";
 import { saveState } from "./state.js";
 import { PROFILE_NAMES, filterToolsByProfile, type ToolProfile } from "./profiles.js";
 import {
@@ -1024,6 +1025,12 @@ export async function startChat({
     // and /model (model selection); see slashCompletions for the contract.
     completer: completer,
   });
+  // Pasted blocks go in as one unit instead of submitting line by line.
+  const pastes = new PasteBuffer();
+  if (rl.terminal) {
+    process.stdout.write(PASTE_ON);
+    installPasteGuard(process.stdin, rl, pastes);
+  }
   const spinner = new Spinner();
   const history: ConversationMessage[] = [];
   let exited = false;
@@ -1078,6 +1085,7 @@ export async function startChat({
       } catch {
         /* servers may already be gone */
       }
+      if (rl.terminal) process.stdout.write(PASTE_OFF);
       rl.close();
       process.exit(0);
     })();
@@ -1086,9 +1094,9 @@ export async function startChat({
   // Re-prompt after a turn completes.
   const loop = async () => {
     if (exited) return;
-    rl.question(PROMPT, async (line: string) => {
+    rl.question(PROMPT, async (typed: string) => {
       if (exited) return;
-      const input = line.trim();
+      const input = pastes.expand(typed).trim();
       if (input === "") return loop();
 
       const parts = input.split(/\s+/).filter(Boolean);
