@@ -32,6 +32,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, openSync } from "node:fs";
 import { appendFile, copyFile, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { isJobChild, jobToolAllowed } from "./job-policy.js";
 import { join, relative, resolve } from "node:path";
 import { runCliChild } from "./child.js";
 import type { ChildProcess } from "./child.js";
@@ -1908,6 +1909,7 @@ export function requiredToolsForRole(): string[] | undefined {
  * arbitrary shell commands, bypassing the allow-list.
  */
 export function roleMayCall(name: string): boolean {
+  if (isJobChild()) return jobToolAllowed(name);
   const role = ralphRole();
   if (name === "run_shell") return role === "chat";
   return role !== "splitter" || SPLITTER_TOOLS.includes(name);

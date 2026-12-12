@@ -115,6 +115,17 @@ try {
     console.log("PASS test7 — shell env supplies defaults");
   }
 
+  // ---- Test 8: background-job flags ---------------------------------------
+  {
+    const d = parse([]);
+    assert(d.jobs.level === null && d.jobs.model === null, `jobs defaults: ${JSON.stringify(d.jobs)}`);
+    const j = parse(["--jobs", "2", "--job-model", "ollama/small"]);
+    assert(j.jobs.level === "2", `jobs level: ${j.jobs.level}`);
+    assert(j.jobs.model === "ollama/small", `job model: ${j.jobs.model}`);
+    assert(JSON.stringify(j.positional) === "[]", `job flags not positional: ${JSON.stringify(j.positional)}`);
+    console.log("PASS test8 — --jobs / --job-model parsed");
+  }
+
   restoreEnv();
   console.log("\nALL CLI-PARSE TESTS PASSED");
 } finally {

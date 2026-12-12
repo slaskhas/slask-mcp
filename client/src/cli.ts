@@ -48,6 +48,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runOneShot, startChat } from "./ui.js";
 import { handleRalphCli, setRalphForwardArgs } from "./ralph.js";
+import { resolveJobsConfig } from "./jobs-config.js";
 import {
   addJob,
   classifyScheduleArg,
@@ -181,6 +182,11 @@ Options:
                          splitter role
       --report-model <provider/id>   Ralph: models.json selection for the
                          final report role
+      --jobs <1|2|3>         Background agent jobs: 1 = none (default), 2 = one
+                         job at a time on the job model, 3 = parallel jobs.
+                         Overrides models.json "jobs.level" / SLASK_JOBS_LEVEL
+      --job-model <provider/id>      Model for background jobs (required at
+                         level 2; level 3 defaults to the chat model)
   -p, --prompt <text>    Run one agent turn with this prompt, print the answer,
                          and exit (instead of the interactive REPL).
   -q, --quiet            Omit the startup banner with --prompt (daemon-fired
@@ -250,6 +256,8 @@ interface CliConfig {
   answerOnly: boolean;
   help: boolean;
   dir: string | null;
+  /** Background-job flags (raw; validated by jobs-config.ts). */
+  jobs: { level: string | null; model: string | null };
   ralph: {
     mode?: string;
     check?: string;
@@ -497,6 +505,7 @@ export function parse(argv: string[]): CliConfig {
     answerOnly: false,
     help: false,
     dir: null,
+    jobs: { level: null, model: null },
     ralph: {},
   };
 
@@ -574,6 +583,10 @@ export function parse(argv: string[]): CliConfig {
       if (++i < argv.length) config.ralph.splitterModel = argv[i];
     } else if (f === "--report-model") {
       if (++i < argv.length) config.ralph.reportModel = argv[i];
+    } else if (f === "--jobs") {
+      if (++i < argv.length) config.jobs.level = argv[i];
+    } else if (f === "--job-model") {
+      if (++i < argv.length) config.jobs.model = argv[i];
     } else {
       config.positional.push(f);
     }
@@ -616,6 +629,8 @@ function baseFwd(config: CliConfig): string[] {
   // overrides (a token on argv is visible in `ps`, so avoid it when env has it).
   if (config.url !== (process.env.SLASK_MCP_URL ?? DEFAULT_URL)) f.push("--url", config.url);
   if (config.token && config.token !== process.env.SLASK_MCP_TOKEN) f.push("--token", config.token);
+  if (config.jobs.level) f.push("--jobs", config.jobs.level);
+  if (config.jobs.model) f.push("--job-model", config.jobs.model);
   return f;
 }
 
@@ -750,6 +765,11 @@ async function main(): Promise<void> {
     // setting from .slask-state.json; an explicit --model wins, and one-shot
     // runs ignore saved state so scripted/scheduled output stays stable.
     const interactive = !config.prompt;
+    // Resolve the background-job setting up front so a bad level/model fails at
+    // startup, not on the first job. Only the interactive REPL runs jobs.
+    const jobsCfg = await resolveJobsConfig(process.cwd(), config.jobs).catch((e: unknown) =>
+      fail(e instanceof Error ? e.message : String(e)),
+    );
     const saved = interactive ? await loadState() : {};
     let topModel;
     if (config.model == null && saved.model !== undefined) {
@@ -801,6 +821,10 @@ async function main(): Promise<void> {
         selection: topModel.selection,
         showTools: saved.showTools,
         toolProfile: saved.toolProfile,
+        jobs: {
+          jobs: jobsCfg,
+          forwardArgs: [...baseFwd(config), ...(config.base ? ["--base-url", config.base] : [])],
+        },
       });
     }
     return;

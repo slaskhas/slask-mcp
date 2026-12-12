@@ -22,6 +22,32 @@ export interface RunCliChildOptions {
   onOutput?: (chunk: string) => void;
   /** Called once with the spawned child (so a caller can kill it on shutdown). */
   onSpawn?: (child: ChildProcess) => void;
+  /**
+   * Own process group, so the terminal's Ctrl+C does not reach the child and
+   * kills signal the whole group (tools the child spawned included). The caller
+   * then owns cleanup: kill the child on shutdown.
+   */
+  detached?: boolean;
+}
+
+/**
+ * Signal a child. With `detached`, signal its whole process group (the child is
+ * its group leader). Falls back to the child alone when the group is gone.
+ */
+export function killChildTree(child: ChildProcess, signal: NodeJS.Signals, detached: boolean): void {
+  if (detached && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // group already gone; fall through to the child itself
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // already exited
+  }
 }
 
 /**
@@ -37,7 +63,9 @@ export function runCliChild(
   const child = spawn(process.execPath, [process.argv[1] ?? "", ...args], {
     stdio: opts.capture ? ["ignore", "pipe", "pipe"] : "inherit",
     env: opts.env ? { ...process.env, ...opts.env } : process.env,
+    detached: opts.detached ?? false,
   });
+  const detached = opts.detached ?? false;
   opts.onSpawn?.(child);
   return new Promise((resolve) => {
     let done = false;
@@ -66,9 +94,9 @@ export function runCliChild(
     // On timeout: SIGTERM, then SIGKILL if the child is still alive.
     const timeoutTimer = setTimeout(() => {
       if (done) return;
-      child.kill("SIGTERM");
+      killChildTree(child, "SIGTERM", detached);
       killTimer = setTimeout(() => {
-        child.kill("SIGKILL");
+        killChildTree(child, "SIGKILL", detached);
         finish(-1);
       }, SIGKILL_GRACE_MS);
     }, opts.timeoutMs);

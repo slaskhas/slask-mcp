@@ -22,7 +22,10 @@ import { dirname, join } from "node:path";
 const SNAPSHOT_DIR = ".slask-state";
 const SNAPSHOT_FILE = "coding.snapshot.json";
 
-const snapshotPath = (cwd: string) => join(cwd, SNAPSHOT_DIR, SNAPSHOT_FILE);
+// `SLASK_SNAPSHOT_FILE` is set only for background-job children (jobs.ts), which
+// keep their own undo record in the job directory instead of the workspace's.
+const snapshotPath = (cwd: string) =>
+  process.env.SLASK_SNAPSHOT_FILE || join(cwd, SNAPSHOT_DIR, SNAPSHOT_FILE);
 
 const EMPTY_SNAPSHOT = { cwd: "", updatedAt: "", entries: {} };
 
@@ -67,7 +70,7 @@ export async function persistSnapshot(baseDir: string): Promise<void> {
       entries: Object.fromEntries(store),
     };
     const path = snapshotPath(baseDir);
-    await mkdir(join(baseDir, SNAPSHOT_DIR), { recursive: true });
+    await mkdir(dirname(path), { recursive: true });
     const tmp =
       `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     await writeFile(tmp, JSON.stringify(snap, null, 2) + "\n", "utf8");

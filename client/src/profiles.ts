@@ -8,7 +8,7 @@
 //   core     read-only: inspect files, search, git status/diff
 //   research core + run_command (read, search, *run* commands)
 //   code     research + file mutation + git commit + sandbox (edit/write)
-//   all      code + schedule + ralph + subagents + skills (the default set)
+//   all      code + schedule + ralph + subagents + skills + jobs (the default set)
 //
 // MCP tools always pass through — a profile trims only *local* (synthetic)
 // tools, so connected servers are never restricted.
@@ -71,6 +71,9 @@ const SKILLS = ["invoke_skill", "run_skill_script"];
 // Subagents.
 const SUBAGENTS = ["run_subagent"];
 
+// Background jobs (offered only when job level 2 or 3 is active).
+const JOBS = ["job_start", "job_status", "job_result", "job_cancel"];
+
 function allowedSet(profile: ToolProfile): Set<string> {
   const out = new Set<string>(READ_ONLY);
   if (profile === "core") return out;
@@ -78,7 +81,7 @@ function allowedSet(profile: ToolProfile): Set<string> {
   if (profile === "research") return out;
   for (const name of CODE) out.add(name);
   if (profile === "code") return out;
-  for (const name of [...SCHEDULE, ...RALPH, ...SKILLS, ...SUBAGENTS]) out.add(name);
+  for (const name of [...SCHEDULE, ...RALPH, ...SKILLS, ...SUBAGENTS, ...JOBS]) out.add(name);
   return out;
 }
 
