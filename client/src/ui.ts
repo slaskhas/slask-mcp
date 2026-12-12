@@ -8,7 +8,7 @@
 // (no TUI lib). `runOneShot` runs a single agent turn for a prompt and exits,
 // used by the `--prompt` flag.
 //
-// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /profile  /snapshot  /undo  /status /diff /verify  /schedule add|list|rm  /ralph  /quit /exit /q
+// REPL commands: /help /h  /tools /t  /skills /s  /reset /clear /c  /compact /summarize  /budget  /profile  /snapshot  /undo  /status /diff /verify  /schedule add|list|rm  /ralph  /jobs  /quit /exit /q
 
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -41,6 +41,7 @@ import {
 } from "./hostshell.js";
 import { saveState } from "./state.js";
 import { PROFILE_NAMES, filterToolsByProfile, type ToolProfile } from "./profiles.js";
+import { JOB_TOOL_NAMES, callJobTool, createJobsRuntime, jobSystemBlock, jobToolsFor, jobsCommandText, takeJobNotice, type JobsRuntime, type JobsRuntimeOptions } from "./job-tools.js";
 import {
   checkpointSystemBlock,
   clearCheckpoint,
@@ -246,6 +247,7 @@ const REPLY_HELP = [
   "  /sandbox  run_shell in Docker (on, default) or on this machine (off: asks before each command, in the given folders)",
   "  /schedule manage scheduled jobs (add/list/rm)",
   "  /ralph    plan/run autonomous Ralph loops (coding or research); /ralph alone for help",
+  "  /jobs     background agent jobs: list them, /jobs <id> for one job's status and result, /jobs cancel <id>",
   "  /quit     (or /exit, /q) leave the REPL — or press Ctrl+C twice (a turn " +
   " in flight is aborted on the first press, then the REPL exits on the second)",
   "",
@@ -359,7 +361,7 @@ const SLASH_COMMANDS = [
   "help", "tools", "skills", "reset", "clear",
   "compact", "summarize", "plan", "snapshot", "undo",
   "status", "diff", "verify",
-  "model", "budget", "verbose", "profile", "sandbox", "schedule", "ralph",
+  "model", "budget", "verbose", "profile", "sandbox", "schedule", "ralph", "jobs",
   "quit", "exit",
 ];
 // Kept in sync with parseScheduleCmd (below) and the /schedule help text.
@@ -461,6 +463,8 @@ export interface ChatState {
    * = no filtering (the current default).
    */
   toolProfile?: ToolProfile;
+  /** Background-job runtime (interactive REPL at level 2 or 3 only). Undefined = no job tools. */
+  jobs?: JobsRuntime;
   /**
    * Designated folders when the sandbox is off (`/sandbox off`); `undefined` =
    * sandbox on (Docker). Not persisted: each launch starts with the sandbox on.
@@ -566,6 +570,9 @@ export function printBanner(state: ChatState, interactive: boolean): void {
       ? `${state.selection} (${state.model})`
       : state.model;
   console.log(`  model  : ${color("cyan", modelLabel)}`);
+  if (state.jobs) {
+    console.log(`  jobs   : level ${state.jobs.level}, background model ${color("cyan", state.jobs.modelLabel())}`);
+  }
   console.log(`  api    : ${color("cyan", effectiveBase)}`);
   // MCP tools (namespaced per server), the built-in file tools, and local-skill
   // tools all show here so the user sees every callable name up front.
@@ -680,6 +687,7 @@ export async function runTurn(
     commandSystemBlock(baseDir) +
     verificationSystemBlock(checks) +
     subagentSystemBlock() +
+    jobSystemBlock(state.jobs) +
     gitSystemBlock() +
     checkpointSystemBlock();
   const allTools = restrictToolsForRole([
@@ -692,6 +700,7 @@ export async function runTurn(
     ...gitTools(),
     ...(skills.length > 0 ? [skillTool(skills), runScriptTool(skills)] : []),
     subagentTool(),
+    ...jobToolsFor(state.jobs),
   ]);
   // Profile filter: trim the local tool list to the session profile so small
   // models don't pay for irrelevant schemas. MCP tools always pass through.
@@ -752,6 +761,10 @@ export async function runTurn(
         args,
       );
     }
+    if (JOB_TOOL_NAMES.includes(name)) {
+      if (!state.jobs) return Promise.reject(new Error(`${name} is not available in this context`));
+      return Promise.resolve().then(() => callJobTool(state.jobs!, name, args));
+    }
     return callToolBy(name, state.registry, args);
   };
 
@@ -783,7 +796,10 @@ export async function runTurn(
     spinner.start("sub-agent working…");
   };
 
-  const userMsg: ConversationMessage = { role: "user", content: prompt };
+  // Jobs that finished while the REPL was idle are told to the model here, once.
+  const jobNote = takeJobNotice(state.jobs);
+  if (jobNote && !opts.answerOnly) console.log(color("dim", jobNote.replace(/\n/g, "\n  ")));
+  const userMsg: ConversationMessage = { role: "user", content: jobNote ? `${jobNote}\n\n${prompt}` : prompt };
   spinner.start("thinking…");
   history.push(userMsg);
   // Turn-start snapshot: includes the new prompt so a death before any tool
@@ -1011,6 +1027,7 @@ export async function startChat({
   openai,
   showTools,
   toolProfile,
+  jobs,
 }: {
   registry: Registry;
   model: string;
@@ -1024,9 +1041,14 @@ export async function startChat({
   showTools?: boolean;
   /** Initial tool profile (restored from saved state by the caller). */
   toolProfile?: ToolProfile;
+  /** Background jobs (level 2 or 3, resolved by the caller). The chat's current model is the level-3 default. */
+  jobs?: Omit<JobsRuntimeOptions, "foregroundModel">;
 }): Promise<void> {
   const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai, toolProfile });
   state.showTools = showTools;
+  if (jobs) {
+    state.jobs = createJobsRuntime({ ...jobs, foregroundModel: () => state.selection ?? state.model }, process.cwd());
+  }
   // Load the catalog's `provider/id` selection list once, before the REPL
   // starts, so the readline completer (which must be synchronous — it runs
   // on each Tab, not awaited) can complete `/model` against it.
@@ -1110,6 +1132,12 @@ export async function startChat({
       /* terminal may be closed; ignore */
     }
     (async () => {
+      try {
+        // Stop background jobs first so their children do not outlive the REPL.
+        await state.jobs?.manager.shutdown();
+      } catch {
+        /* a job that will not stop is handled by the exit hook */
+      }
       try {
         await closeAll(state.registry);
       } catch {
@@ -1499,6 +1527,12 @@ export async function startChat({
         state.toolProfile = arg as ToolProfile;
         await saveState({ toolProfile: state.toolProfile });
         console.log(color("green", `  tool profile is now ${state.toolProfile}.`));
+        return loop();
+      }
+      // /jobs — background agent jobs: list, one job's status/result, or cancel.
+      if (parts.length > 0 && parts[0].toLowerCase() === "/jobs") {
+        process.stdout.write("\n");
+        console.log(jobsCommandText(state.jobs, parts.slice(1)));
         return loop();
       }
       // /budget — set (or view) the per-turn tool-call cap for this session.

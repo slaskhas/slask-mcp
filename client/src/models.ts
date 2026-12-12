@@ -105,8 +105,21 @@ interface ProviderDef {
   models: ModelEntry[];
 }
 
+/** Background-job capacity (`models.json` top-level `jobs`). Absent = level 1. */
+export interface JobsSetting {
+  /** 1 = no background jobs, 2 = one job at a time on `model`, 3 = parallel jobs up to `maxParallel`. */
+  level: 1 | 2 | 3;
+  /** `provider/id` selection for background jobs. Required at level 2; optional at level 3 (falls back to the chat model). */
+  model?: string;
+  /** Level 3 concurrency cap (integer 1–16). */
+  maxParallel?: number;
+  /** Per-job wall-clock limit in minutes (> 0). */
+  timeoutMinutes?: number;
+}
+
 export interface ModelFile {
   models: { providers: Record<string, ProviderDef> };
+  jobs?: JobsSetting;
 }
 
 export interface ResolvedModel {
@@ -311,6 +324,41 @@ function validateProvider(name: string, p: unknown): ProviderDef {
   return provider;
 }
 
+function validateJobs(raw: unknown): JobsSetting {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`models.json: "jobs" must be an object`);
+  }
+  const o = raw as Record<string, unknown>;
+  const level = (o.level === undefined ? 1 : o.level) as 1 | 2 | 3;
+  if (![1, 2, 3].includes(level)) {
+    throw new Error(`models.json: "jobs.level" must be 1, 2 or 3`);
+  }
+  const out: JobsSetting = { level };
+  if (o.model !== undefined) {
+    const m = String(o.model).trim();
+    if (m === "") throw new Error(`models.json: "jobs.model" is empty`);
+    out.model = m;
+  }
+  if (level === 2 && out.model === undefined) {
+    throw new Error(`models.json: "jobs.model" is required at level 2 (a provider/id selection)`);
+  }
+  if (o.maxParallel !== undefined) {
+    const n = o.maxParallel;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 16) {
+      throw new Error(`models.json: "jobs.maxParallel" must be an integer from 1 to 16`);
+    }
+    out.maxParallel = n;
+  }
+  if (o.timeoutMinutes !== undefined) {
+    const t = o.timeoutMinutes;
+    if (typeof t !== "number" || !(t > 0)) {
+      throw new Error(`models.json: "jobs.timeoutMinutes" must be a number greater than 0`);
+    }
+    out.timeoutMinutes = t;
+  }
+  return out;
+}
+
 /**
  * Read `<cwd>/models.json`. Returns the parsed catalog when the file is valid;
  * `null` when it is simply missing; a descriptive `Error` when it exists but is
@@ -330,7 +378,7 @@ export async function loadModelsFile(cwd: string): Promise<ModelFile | null> {
       `${MODELS_FILE_NAME} in ${cwd} must be a JSON object with a "models" key`,
     );
   }
-  const top = parsed as { models?: unknown };
+  const top = parsed as { models?: unknown; jobs?: unknown };
   if (!top.models || typeof top.models !== "object" || Array.isArray(top.models)) {
     throw new Error(
       `${MODELS_FILE_NAME} in ${cwd} must be a JSON object with a "models" key`,
@@ -356,7 +404,8 @@ export async function loadModelsFile(cwd: string): Promise<ModelFile | null> {
       `${MODELS_FILE_NAME} in ${cwd} has no providers — add at least one`,
     );
   }
-  return { models: { providers } };
+  const jobs = top.jobs === undefined ? undefined : validateJobs(top.jobs);
+  return { models: { providers }, ...(jobs ? { jobs } : {}) };
 }
 
 /** Persist a catalog atomically to `<cwd>/models.json`. */
