@@ -15,8 +15,8 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, resolve, sep } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
 
@@ -143,6 +143,8 @@ export function parseTimeout(raw: unknown, fallback: number): number {
  */
 export function buildDockerArgs(opts: {
   baseDir: string;
+  /** Host dir bind-mounted at /workspace; defaults to baseDir (the git root for git commands). */
+  mountDir?: string;
   command: string;
   cwd?: unknown;
   config: SandboxConfig;
@@ -151,13 +153,17 @@ export function buildDockerArgs(opts: {
   gid?: number;
 }): string[] {
   const { baseDir, command, config, containerName } = opts;
+  const mountDir = opts.mountDir ?? baseDir;
   const uid = opts.uid;
   const gid = opts.gid;
   const user =
     uid !== undefined && gid !== undefined
       ? `${uid}:${gid}`
       : "1000:1000";
-  const workdir = containerWorkdir(baseDir, opts.cwd);
+  // cwd is relative to the launch dir; map it into the mounted tree.
+  const rawCwd = String(opts.cwd ?? "").trim();
+  if (isAbsolute(rawCwd)) throw new Error("cwd must be relative to the launch directory");
+  const workdir = containerWorkdir(mountDir, join(relative(mountDir, baseDir), rawCwd));
   return [
     "run",
     "--rm",
@@ -181,7 +187,7 @@ export function buildDockerArgs(opts: {
     "--workdir",
     workdir,
     "--mount",
-    `type=bind,src=${baseDir},dst=${CONTAINER_WORKSPACE}`,
+    `type=bind,src=${mountDir},dst=${CONTAINER_WORKSPACE}`,
     "--tmpfs",
     "/tmp:rw,noexec,nosuid,size=256m",
     "--env",
@@ -294,15 +300,18 @@ export async function runInSandbox(
   const timeoutMs = parseTimeout(input.timeoutMs, config.timeoutMs);
   // Resolve the physical launch dir so the bind mount cannot point elsewhere.
   const physicalBase = await realpath(baseDir).catch(() => resolve(baseDir));
-  if (physicalBase.includes(",")) {
+  // git needs .git, which lives at the repo root, so mount that instead.
+  const mountDir = isGitCommand(command) ? await findGitRoot(physicalBase) : physicalBase;
+  if (mountDir.includes(",")) {
     throw new Error(
-      "the launch directory path contains a comma, which Docker --mount cannot represent: " +
-        physicalBase,
+      "the mounted directory path contains a comma, which Docker --mount cannot represent: " +
+        mountDir,
     );
   }
   const containerName = `slask-sandbox-${process.pid}-${randomBytes(6).toString("hex")}`;
   const args = buildDockerArgs({
     baseDir: physicalBase,
+    mountDir,
     command,
     cwd: input.cwd,
     config,
@@ -314,7 +323,23 @@ export async function runInSandbox(
     deps.runDocker ??
     ((a: string[], t: number) => spawnDocker(a, t, containerName));
   const result = await run(args, timeoutMs);
-  return withMountHint(result, physicalBase, config.image);
+  return withMountHint(result, mountDir, config.image);
+}
+
+/** True when the command invokes git (a word `git`, e.g. after `&&`, `|`, or `;`). */
+export function isGitCommand(command: string): boolean {
+  return /(^|[\s;&|(])git(\s|$)/.test(command);
+}
+
+/** Nearest ancestor of `dir` (inclusive) holding a `.git` entry; `dir` if none. */
+export async function findGitRoot(dir: string): Promise<string> {
+  let cur = dir;
+  for (;;) {
+    if (await stat(join(cur, ".git")).then(() => true, () => false)) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) return dir;
+    cur = parent;
+  }
 }
 
 /**
@@ -369,7 +394,8 @@ export function sandboxTool(): OpenAiFunctionTool {
       description:
         "Run a shell command in a disposable Docker sandbox. The launch " +
         "directory is mounted read-write at /workspace and is the working " +
-        "directory; no other host paths, host environment, or network are " +
+        "directory (for git commands the enclosing repository root is mounted " +
+        "instead); no other host paths, host environment, or network are " +
         "available. The container has a read-only root filesystem, dropped " +
         "capabilities, and CPU/memory/PID/time limits. Use this for builds, " +
         "tests, linters, and other project commands. Docker must be installed " +
