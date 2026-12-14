@@ -46,7 +46,7 @@ import type { CallToolResult, OpenAiFunctionTool } from "./types.js";
 
 /** Default allow-list (bare program names only). Moved from ralph.ts. */
 export const DEFAULT_ALLOW = [
-  "git", "npm", "pnpm", "npx", "node", "tsc", "cargo", "python3", "make", "ls", "cat",
+    "git", "npm", "pnpm", "npx", "node", "tsc", "cargo", "python3", "make", "ls", "cat", "pwd",
 ];
 
 /** Default per-command timeout for CHAT, in seconds (env/file can override). */

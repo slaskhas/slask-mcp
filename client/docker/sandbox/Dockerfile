@@ -3,7 +3,7 @@
 # The container runs as the host user's uid/gid on a read-only root filesystem
 # (see src/sandbox.ts), so everything must be installed at build time. Add the
 # tools your projects need here, then rebuild.
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \

@@ -545,7 +545,7 @@ disposable Docker container (`docker run --rm`) with:
 - bounded stdout/stderr and the command's exit code returned to the model.
 
 The default image, `slask-sandbox:latest`, is built from
-[`docker/sandbox/Dockerfile`](docker/sandbox/Dockerfile) (node 22, python 3,
+[`docker/sandbox/Dockerfile`](docker/sandbox/Dockerfile) (node 26, python 3,
 git, jq, ripgrep, make, a C toolchain). Build it once with
 `npm run sandbox:build`; edit the Dockerfile to add tools and rebuild. Set
 `SLASK_SANDBOX_IMAGE` to use a different image.

@@ -114,6 +114,8 @@ import type { CallToolResult } from "../types.js";
   const savedKey = process.env.OPENAI_API_KEY;
   const savedBase = process.env.API_BASE;
   const savedBedrock = process.env.AWS_BEARER_TOKEN_BEDROCK;
+  delete process.env.API_BASE;
+  delete process.env.AWS_BEARER_TOKEN_BEDROCK;
   try {
     // real OpenAI endpoint, no key -> throw
     process.env.OPENAI_API_KEY = "";
