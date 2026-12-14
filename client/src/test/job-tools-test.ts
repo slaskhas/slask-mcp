@@ -11,6 +11,7 @@
 //     job_cancel (not active -> error), errors for missing prompt/id/unknown id.
 //   * profiles: core trims job tools; all keeps them.
 //   * runTurn: the model's job_start call reaches the manager and returns the id.
+//   * runOneShot: the scripted path offers the same tools and dispatches job_start.
 
 import assert from "node:assert/strict";
 import { mkdir, rm } from "node:fs/promises";
@@ -30,7 +31,7 @@ import {
 } from "../job-tools.js";
 import type { JobRunner } from "../jobs.js";
 import { filterToolsByProfile } from "../profiles.js";
-import { Spinner, printBanner, runTurn } from "../ui.js";
+import { Spinner, printBanner, runOneShot, runTurn } from "../ui.js";
 
 import type { OpenAI } from "openai";
 import type { ConversationMessage, Registry } from "../types.js";
@@ -296,6 +297,72 @@ try {
     assert(userContent.startsWith("[Background jobs finished") && userContent.endsWith("what now?"), `user message: ${userContent}`);
     await rt.manager.shutdown();
     console.log("PASS test8 — finished-job notice reaches the next turn");
+  }
+
+  // ---- Test 9: runOneShot offers job tools and dispatches job_start -------
+  {
+    const launchArgs: string[][] = [];
+    const runner: JobRunner = ({ onSpawn, args }) => {
+      launchArgs.push([...args]);
+      onSpawn({ pid: undefined, kill: () => true } as never);
+      return new Promise((resolve) => setTimeout(() => resolve({ code: 0, output: "bg done" }), 5));
+    };
+    const seenTools: string[][] = [];
+    let systemText = "";
+    let n = 0;
+    const openai = {
+      chat: {
+        completions: {
+          async create(req: { tools?: Array<{ function: { name: string } }>; messages: ConversationMessage[] }) {
+            n++;
+            if (n === 1) {
+              seenTools.push((req.tools ?? []).map((t) => t.function.name));
+              systemText = String(req.messages[0]?.content ?? "");
+              return {
+                choices: [
+                  {
+                    finish_reason: "tool_calls",
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        { id: "c1", type: "function", function: { name: "job_start", arguments: JSON.stringify({ prompt: "background work" }) } },
+                      ],
+                    },
+                  },
+                ],
+              };
+            }
+            return { choices: [{ finish_reason: "stop", message: { role: "assistant", content: "delegated it" } }] };
+          },
+        },
+      },
+    } as unknown as OpenAI;
+    const registry = { views: [], warnings: [], keyedViews: [], byKey: new Map() } as unknown as Registry;
+    const code = await runOneShot({
+      registry,
+      model: "test-model",
+      prompt: "delegate some work",
+      quiet: true,
+      answerOnly: true,
+      openai,
+      jobs: {
+        jobs: { level: 2, limit: 1, model: { selection: "ollama/small" } as never, timeoutMs: 60_000 },
+        forwardArgs: ["--jobs", "2"],
+        dir: freshDir(),
+        run: runner,
+      },
+    });
+    assert(code === 0, `one-shot exit: ${code}`);
+    assert(seenTools[0]!.includes("job_start"), `job_start offered to one-shot: ${JSON.stringify(seenTools[0])}`);
+    assert(systemText.includes("Background jobs:"), "job system block in one-shot prompt");
+    assert(launchArgs.length === 1, `runner launched ${launchArgs.length}x`);
+    const a = launchArgs[0]!;
+    const pi = a.indexOf("--prompt");
+    assert(pi !== -1 && a[pi + 1] === "background work", `launch prompt: ${JSON.stringify(a)}`);
+    const mi = a.indexOf("--model");
+    assert(mi !== -1 && a[mi + 1] === "ollama/small", `launch model: ${JSON.stringify(a)}`);
+    console.log("PASS test9 — runOneShot offers job tools and dispatches job_start");
   }
 
   console.log("\nALL JOB-TOOLS TESTS PASSED");

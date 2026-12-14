@@ -808,6 +808,10 @@ async function main(): Promise<void> {
         prompt: config.prompt,
         quiet: config.quiet,
         answerOnly: config.answerOnly,
+        jobs: {
+          jobs: jobsCfg,
+          forwardArgs: [...baseFwd(config), ...(config.base ? ["--base-url", config.base] : [])],
+        },
       });
       process.exit(code);
     } else {
