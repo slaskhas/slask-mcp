@@ -81,6 +81,13 @@ const asyncThrown = async (f: () => Promise<unknown>): Promise<string> => {
   return message;
 };
 
+// The per-turn cap is resolved as runtimeCap > SLASK_MAX_TOOL_ITERATIONS >
+// MAX_TOOL_ITERATIONS. These tests assert against the exported constant, so
+// hide the env knob (set by Ralph's child processes or the user) for the cap
+// tests below and restore it afterwards.
+const savedToolCap = process.env.SLASK_MAX_TOOL_ITERATIONS;
+delete process.env.SLASK_MAX_TOOL_ITERATIONS;
+
 // ---------------------------------------------------------------------------
 // 1. Safety cap: a tool call every round -> stops after 8 iterations
 // ---------------------------------------------------------------------------
@@ -285,6 +292,10 @@ const asyncThrown = async (f: () => Promise<unknown>): Promise<string> => {
   assert(calls.length === 1, "tool still ran");
   console.log("PASS test7 — <reasoning> stripped from answer and history");
 }
+
+// Restore the env knob for the rest of the process.
+if (savedToolCap === undefined) delete process.env.SLASK_MAX_TOOL_ITERATIONS;
+else process.env.SLASK_MAX_TOOL_ITERATIONS = savedToolCap;
 
 console.log("\nALL AGENT EDGES TESTS PASSED");
 process.exit(0);

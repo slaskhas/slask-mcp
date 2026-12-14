@@ -411,7 +411,7 @@ export async function runAgentTurn(
       if (finishReason === "length") {
         throw new Error(
           "the response was cut off by the token limit — try a shorter prompt " +
-            `(max_tokens=${maxTokens}; this also happens when the model's context window is full)`,
+            `(max_tokens=${maxTokens}; set SLASK_MAX_TOKENS to raise it; this also happens when the model's context window is full)`,
         );
       }
       if (unmet() && nudges < 2) {
