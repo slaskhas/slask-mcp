@@ -1656,6 +1656,7 @@ export async function runOneShot({
   quiet,
   answerOnly,
   toolProfile,
+  jobs,
 }: {
   registry: Registry;
   model: string;
@@ -1676,8 +1677,18 @@ export async function runOneShot({
   // Optional tool profile for this one-shot turn. `undefined` (the default)
   // leaves the full tool list (stable output for scheduled/scripted runs).
   toolProfile?: ToolProfile;
+  // Background jobs (level 2 or 3, resolved by the caller). The one-shot's
+  // current model is the level-3 default job model; on exit the jobs are shut
+  // down so their children do not outlive the process (same as the REPL).
+  jobs?: Omit<JobsRuntimeOptions, "foregroundModel">;
 }): Promise<number> {
   const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai, toolProfile });
+  if (jobs) {
+    state.jobs = createJobsRuntime({
+      ...jobs,
+      foregroundModel: () => state.selection ?? state.model,
+    }, process.cwd());
+  }
   if (!quiet && !answerOnly) {
     printBanner(state, false);
   }
@@ -1689,6 +1700,13 @@ export async function runOneShot({
   const spinner = answerOnly ? new Spinner(new Writable({ write: (_c, _e, cb) => cb() })) : new Spinner();
   const history: ConversationMessage[] = [];
   const answer = await runTurn(state, prompt, history, spinner, { answerOnly });
+  if (state.jobs) {
+    try {
+      await state.jobs.manager.shutdown();
+    } catch {
+      /* a job that will not stop is handled by the process exit hook */
+    }
+  }
   await closeAll(state.registry);
   if (answer === null) {
     return 1;
