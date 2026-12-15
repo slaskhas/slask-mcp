@@ -1180,6 +1180,109 @@ async function main(): Promise<void> {
     await rm(base, { recursive: true, force: true });
   }
 
+  // -- test28: window-aware limits thread through plan + enforcement (C6) ----
+  {
+    delete process.env.MAX_CONTEXT_TOKENS; // window tests must not inherit a dev .env cap
+
+    // 1) limitsOf: the passed window wins over the 32k default; a run setting caps it
+    assert.deepEqual(limitsOf({}, undefined), {
+      contextTokens: 32000,
+      source: "default",
+      toolBudget: 25,
+      contextChars: 80000,
+      resultChars: 8000,
+      maxTokens: 4000,
+      maxItems: 3,
+    });
+    assert.deepEqual(limitsOf({}, 131070), {
+      contextTokens: 131070,
+      source: "model",
+      toolBudget: 25,
+      contextChars: 327675,
+      resultChars: 32767,
+      maxTokens: 16383,
+      maxItems: 8,
+    });
+    assert.deepEqual(limitsOf({ contextTokens: 40000 }, 131070), {
+      contextTokens: 40000, // run setting wins over the larger window
+      source: "config",
+      toolBudget: 25,
+      contextChars: 100000,
+      resultChars: 10000,
+      maxTokens: 5000,
+      maxItems: 4,
+    });
+    console.log("PASS test28.1 — limitsOf: window > default; run setting caps the window");
+
+    // 2) planPrompt text: ~3 without window, ~8 with a 131k window
+    const baseA = await tmp();
+    const prd = await createRun(baseA, { name: "x", mode: "research", description: "Compare A and B" });
+    const p0 = planPrompt(prd, false, true, ".slask-ralph/x", {});
+    const p8 = planPrompt(prd, false, true, ".slask-ralph/x", {}, 131070);
+    assert.match(p0, /at most ~3 sources/);
+    assert.match(p8, /at most ~8 sources/);
+    assert.ok(p8.includes("at least 9"), "the 131k prompt names the 9+ rejection threshold");
+    assert.match(p8, /10\+/);
+
+    // 3) /ralph plan in the REPL threads the window
+    const res8 = await runRalphRepl(
+      parseRalphCmd("/ralph plan x research Compare A and B")!,
+      baseA,
+      undefined,
+      131070,
+    );
+    assert.match(res8.prompt ?? "", /at most ~8 sources/, "REPL plan ~8 with window");
+    const res3 = await runRalphRepl(parseRalphCmd("/ralph plan x research Compare A and B")!, baseA);
+    assert.match(res3.prompt ?? "", /at most ~3 sources/, "REPL plan ~3 without window");
+    await rm(baseA, { recursive: true, force: true });
+    console.log("PASS test28.2/3 — planPrompt + /ralph plan thread the model window");
+
+    const task = (n: number) => ({
+      title: "Collect sources",
+      description: "short description",
+      acceptanceCriteria: [`at least ${n} distinct sources cited`, "report.md exists"],
+    });
+
+    // 4) enforcement via ralph_add_task (chat role: SLASK_RALPH_DIR unset)
+    const baseB = await tmp();
+    await createRun(baseB, { name: "g", mode: "research", description: "research run" });
+    await assert.rejects(callRalphTool(baseB, "ralph_add_task", { run: "g", ...task(4) }), /too coarse/);
+    assert.equal((await loadPrd(baseB, "g")).tasks.length, 0, "4-source task rejected at the 32k default");
+    const added = await callRalphTool(baseB, "ralph_add_task", { run: "g", ...task(8) }, 131070);
+    assert.ok(!added.isError, "8-source task allowed at the 131k window (no reject)");
+    assert.equal((await loadPrd(baseB, "g")).tasks.length, 1, "the allowed task lands in the run");
+    await assert.rejects(callRalphTool(baseB, "ralph_add_task", { run: "g", ...task(9) }, 131070), /too coarse/);
+    assert.equal((await loadPrd(baseB, "g")).tasks.length, 1, "9-source task rejected at the 131k window");
+    await rm(baseB, { recursive: true, force: true });
+    console.log("PASS test28.4 — ralph_add_task follows the window (4 reject, 8 allow, 9 reject)");
+
+    // 5) splitTask is window-aware
+    const baseC = await tmp();
+    await createRun(baseC, { name: "sw", mode: "research", description: "research run", tasks: [{ title: "big" }, { title: "other" }] });
+    const mid = task(6);
+    const ids = await splitTask(baseC, "sw", "T1", [mid, { ...mid }], 131070);
+    assert.deepEqual(ids, ["T1.1", "T1.2"], "6-source subs split fine at the 131k window");
+    await assert.rejects(splitTask(baseC, "sw", "T2", [mid, { ...mid }]), /too coarse/, "6-source subs rejected at the 32k default");
+    await rm(baseC, { recursive: true, force: true });
+    console.log("PASS test28.5 — splitTask accepts subs at 131k, rejects at 32k");
+
+    // 6) ralph status shows the effective window-aware limits
+    const baseD = await tmp();
+    await createRun(baseD, { name: "gs", mode: "research", description: "status run" });
+    assert.match(
+      await formatStatus(baseD, "gs", 131070),
+      /limits: ~131070 tokens of context, 25 tool calls per iteration \(model\)/,
+    );
+    assert.match(
+      await formatStatus(baseD, "gs"),
+      /limits: ~32000 tokens of context, 25 tool calls per iteration \(default/,
+    );
+    await rm(baseD, { recursive: true, force: true });
+    console.log("PASS test28.6 — ralph status shows the effective (window-aware) limits");
+
+    console.log("PASS test28 (C6) — window-aware limits thread through plan + enforcement");
+  }
+
   process.exit(0);
 }
 

@@ -17,11 +17,12 @@ parts relevant to its task. Give each task a description that names the spec
 sections it implements, so iterations don't re-read everything.
 
 ## Task size is a hard limit
-Each iteration has only a small context (the model's `MAX_CONTEXT_TOKENS`, default 32000 tokens) and a tool
-budget (default 25 calls). A multi-question goal usually needs 10-25 tasks, not 4-6. One task =
-one output file, 2-4 criteria, at most ~3 sources/pages/files. Split per question and per
-option/source group; give each comparison or summary its own task that reads the earlier
-findings. Oversized tasks are rejected by `ralph_add_task`/`ralph_create`.
+Each iteration runs in a fresh context (the model's own window — run `ralph status` for the exact
+token budget and per-item cap for your model; default 32000 tokens / ~3 items, up to ~8 on a large
+window) and a tool budget (default 25 calls). A multi-question goal usually needs 10-25 tasks, not
+4-6. One task = one output file, 2-4 criteria, at most ~3–8 sources/pages/files (grows with the
+window). Split per question and per option/source group; give each comparison or summary its own task
+that reads the earlier findings. Oversized tasks are rejected by `ralph_add_task`/`ralph_create`.
 
 ## Splitting the goal
 - One task = one iteration. If you cannot describe it in two sentences, split it.

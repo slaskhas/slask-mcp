@@ -733,7 +733,7 @@ export async function runTurn(
       return callCommandTool(baseDir, name, args);
     }
     if (RALPH_TOOL_NAMES.includes(name)) {
-      return callRalphTool(baseDir, name, args);
+      return callRalphTool(baseDir, name, args, state.contextWindow);
     }
     if (GIT_TOOL_NAMES.includes(name)) {
       // `commitAllowed` = the current turn's prompt explicitly asked for a commit.
@@ -1573,7 +1573,7 @@ export async function startChat({
           if (ralphParsed.kind === "split") {
             console.log(color("dim", `  splitting ${ralphParsed.id} (runs a model pass; this can take a minute)…`));
           }
-          const res = await runRalphRepl(ralphParsed, state.baseDir);
+          const res = await runRalphRepl(ralphParsed, state.baseDir, undefined, state.contextWindow);
           if (res.prompt === undefined) {
             if (res.text !== undefined) {
               const failed = res.text.startsWith("✗");

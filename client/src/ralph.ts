@@ -607,8 +607,8 @@ export function lintTask(mode: RalphMode, t: TaskLike, maxItems: number = limits
 }
 
 /** Throw (so the planning model sees it and retries) when any task is too coarse. */
-export function assertGranular(mode: RalphMode, tasks: TaskLike[], cfg: Partial<RalphConfig> = {}): void {
-  const lim = limitsOf(cfg);
+export function assertGranular(mode: RalphMode, tasks: TaskLike[], cfg: Partial<RalphConfig> = {}, modelMaxContext?: number): void {
+  const lim = limitsOf(cfg, modelMaxContext);
   const lines = tasks.flatMap((t, i) => lintTask(mode, t, lim.maxItems).map((p) => `- task ${i + 1} "${t.title ?? ""}": ${p}`));
   if (lines.length === 0) return;
   throw new Error(
@@ -619,14 +619,14 @@ export function assertGranular(mode: RalphMode, tasks: TaskLike[], cfg: Partial<
 }
 
 /** Replace task `id` with 2-6 smaller tasks (T2 -> T2.1, T2.2, ...); returns the new ids. */
-export async function splitTask(base: string, name: string, id: string, subs: NewTask[]): Promise<string[]> {
+export async function splitTask(base: string, name: string, id: string, subs: NewTask[], modelMaxContext?: number): Promise<string[]> {
   const prd = await loadPrd(base, name);
   const i = prd.tasks.findIndex((t) => t.id === id);
   if (i < 0) throw new Error(`no task ${id} in run "${name}"`);
   const depth = id.split(".").length - 1;
   if (depth >= MAX_SPLIT_DEPTH) throw new Error(`${id} was already split ${depth} times — it cannot be split further`);
   if (subs.length < 2 || subs.length > 6) throw new Error("split into 2 to 6 smaller tasks");
-  assertGranular(prd.mode, subs, await loadConfig(base, name).catch(() => ({})));
+  assertGranular(prd.mode, subs, await loadConfig(base, name).catch(() => ({})), modelMaxContext);
   const orig = prd.tasks[i];
   const made = subs.map((s, k) => toTask({ ...s, id: `${id}.${k + 1}`, priority: orig.priority + (k + 1) / 100 }, k));
   prd.tasks.splice(i, 1, ...made);
@@ -686,7 +686,7 @@ export async function stopRun(base: string, name: string): Promise<boolean> {
   return true;
 }
 
-export async function formatStatus(base: string, name: string): Promise<string> {
+export async function formatStatus(base: string, name: string, modelMaxContext?: number): Promise<string> {
   const prd = await loadPrd(base, name);
   const cfg = await loadConfig(base, name).catch(() => null);
   const st = await readStatus(base, name);
@@ -701,8 +701,8 @@ export async function formatStatus(base: string, name: string): Promise<string> 
   if (sz !== null) lines.push(`  spec: ${STATE_DIR}/${name}/${SPEC_FILE} (${Math.max(1, Math.round(sz / 1024))} KB)`);
   if (cfg && prd.mode === "research") lines.push(`  output: ${outputDirOf(name, cfg)}/ (findings/, report.md)`);
   if (cfg) {
-    const lim = limitsOf(cfg);
-    const src = lim.source === "env" ? " (MAX_CONTEXT_TOKENS)" : lim.source === "config" ? " (run setting)" : " (default; set MAX_CONTEXT_TOKENS in .env)";
+    const lim = limitsOf(cfg, modelMaxContext);
+    const src = lim.source === "env" ? " (MAX_CONTEXT_TOKENS)" : lim.source === "config" ? " (run setting)" : lim.source === "model" ? " (model)" : " (default; set MAX_CONTEXT_TOKENS in .env)";
     lines.push(`  limits: ~${lim.contextTokens} tokens of context, ${lim.toolBudget} tool calls per iteration${src}`);
   }
   if (cfg) lines.push(`  verifier: ${prd.mode === "code" ? cfg.check ?? "(none — trusts the worker's claim)" : "checker pass"}; max ${cfg.maxIterations} iterations per task`);
@@ -1753,6 +1753,7 @@ export async function callRalphTool(
   base: string,
   name: string,
   args: Record<string, unknown>,
+  modelMaxContext?: number,
 ): Promise<CallToolResult> {
   if (!ROLE_TOOLS[ralphRole()].includes(name)) {
     throw new Error(`tool ${name} is not available in this context`);
@@ -1766,10 +1767,10 @@ export async function callRalphTool(
       return text(lines.join("\n"));
     }
     case "ralph_status":
-      return text(await formatStatus(base, resolveRun(args)));
+      return text(await formatStatus(base, resolveRun(args), modelMaxContext));
     case "ralph_create": {
       const newTasks = Array.isArray(args.tasks) ? (args.tasks as NewTask[]) : [];
-      assertGranular(((str(args.mode) || "code") as RalphMode), newTasks, {});
+      assertGranular(((str(args.mode) || "code") as RalphMode), newTasks, {}, modelMaxContext);
       const prd = await createRun(base, {
         name: str(args.name),
         mode: (str(args.mode) || "code") as RalphMode,
@@ -1791,7 +1792,7 @@ export async function callRalphTool(
         acceptanceCriteria: Array.isArray(args.acceptanceCriteria) ? (args.acceptanceCriteria as string[]) : [],
         evidence: Array.isArray(args.evidence) ? (args.evidence as string[]) : [],
       };
-      assertGranular((await loadPrd(base, run)).mode, [nt], await loadConfig(base, run).catch(() => ({})));
+      assertGranular((await loadPrd(base, run)).mode, [nt], await loadConfig(base, run).catch(() => ({})), modelMaxContext);
       const t = await addTask(base, run, nt);
       return text(`added ${t.id}: ${t.title}`);
     }
@@ -1858,7 +1859,7 @@ export async function callRalphTool(
       const id = process.env.SLASK_RALPH_TASK ?? "";
       if (id === "") throw new Error("no current task to split");
       try {
-        const ids = await splitTask(base, run, id, Array.isArray(args.tasks) ? (args.tasks as NewTask[]) : []);
+        const ids = await splitTask(base, run, id, Array.isArray(args.tasks) ? (args.tasks as NewTask[]) : [], modelMaxContext);
         await writeSplitResult(runDir(base, run), { taskId: id, ok: true, ids });
         return text(`${id} replaced by ${ids.join(", ")} — the loop will work on them next; stop now.`);
       } catch (e) {
@@ -2090,6 +2091,7 @@ export async function runRalphRepl(
   p: RalphParse,
   base: string = process.cwd(),
   agentFn?: (a: AgentRunArgs) => Promise<ExecResult>,
+  modelMaxContext?: number,
 ): Promise<{ text?: string; prompt?: string }> {
   try {
     switch (p.kind) {
@@ -2105,7 +2107,7 @@ export async function runRalphRepl(
         return { text: lines.join("\n") };
       }
       case "status":
-        return { text: await formatStatus(base, p.name) };
+        return { text: await formatStatus(base, p.name, modelMaxContext) };
       case "init": {
         const spec = p.spec ? await readSpecSource(base, p.spec) : undefined;
         await createRun(base, { name: p.name, mode: p.mode, spec });
@@ -2151,7 +2153,7 @@ export async function runRalphRepl(
         const prd = await loadPrd(base, p.name);
         const relDir = relative(base, runDir(base, p.name));
         const cfg = await loadConfig(base, p.name).catch(() => ({}));
-        return { prompt: planPrompt(prd, (await specSize(base, p.name)) !== null, true, relDir, cfg) };
+        return { prompt: planPrompt(prd, (await specSize(base, p.name)) !== null, true, relDir, cfg, modelMaxContext) };
       }
     }
   } catch (e) {
@@ -2282,7 +2284,7 @@ export async function splitViaAgent(
   const gone = !after.tasks.some((t) => t.id === id);
   const ok = gone && ids.length >= 2;
   if (ok) {
-    return { ok, ids, code: r.code, reason: "", text: `✓ split ${id} into ${ids.join(", ")}:\n${await formatStatus(base, name)}` };
+    return { ok, ids, code: r.code, reason: "", text: `✓ split ${id} into ${ids.join(", ")}:\n${await formatStatus(base, name, m.contextWindow)}` };
   }
   const res = await readSplitResult(dir);
   const reason =
@@ -2315,7 +2317,7 @@ export async function handleRalphCli(a: RalphCliArgs, base: string = process.cwd
     }
     case "status":
       if (name === undefined) return handleRalphCli({ ...a, positional: ["ralph", "list"] }, base);
-      log(await formatStatus(base, name));
+      log(await formatStatus(base, name, (await resolveModel(base, { selection: a.model ?? null, baseOverride: a.base ?? null })).contextWindow));
       return 0;
     case "init": {
       if (name === undefined) throw new Error(CLI_USAGE);
@@ -2355,7 +2357,7 @@ export async function handleRalphCli(a: RalphCliArgs, base: string = process.cwd
         const topModel = await resolveModel(base, { selection: a.model ?? null, baseOverride: a.base ?? null });
         const prompt = planPrompt(prd, spec !== undefined, false, relative(base, runDir(base, name)), await loadConfig(base, name), topModel.contextWindow);
         const code = await (deps.planFn ?? defaultPlanFn)(name, prompt);
-        log(await formatStatus(base, name));
+        log(await formatStatus(base, name, topModel.contextWindow));
         if (code !== 0) log(`⚠ planning exited with code ${code} — review the task list, or add tasks with \`ralph add\``);
         return code === 0 ? 0 : 1;
       }
