@@ -27,6 +27,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && ln -s /usr/bin/python3 /usr/local/bin/python
 
+# Get Rust
+RUN curl https://sh.rustup.rs -sSf | bash -s -- -y
+
+RUN echo 'source $HOME/.cargo/env' >> $HOME/.bashrc
+
 # git refuses to operate on a bind-mounted repo owned by another uid.
 RUN git config --system --add safe.directory /workspace \
  && git config --system --add safe.directory '*'
