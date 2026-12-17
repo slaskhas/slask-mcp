@@ -1683,6 +1683,13 @@ export async function runOneShot({
   jobs?: Omit<JobsRuntimeOptions, "foregroundModel">;
 }): Promise<number> {
   const state = await buildChatState({ registry, model, base, apiKey, maxTokens, contextWindow, selection, openai, toolProfile });
+  // Headless Ralph worker role (worker/verifier/report children): route run_shell
+  // to the host rather than Docker. Those clients always run inside their own
+  // container, so a host shell is no wider than the sandbox; with no TTY the
+  // commands are auto-approved (the designated folder is the remaining limit).
+  if (process.env.SLASK_RALPH_ROLE === "worker") {
+    state.sandboxOff = await resolveFolders(process.cwd(), []);
+  }
   if (jobs) {
     state.jobs = createJobsRuntime({
       ...jobs,
@@ -1699,7 +1706,10 @@ export async function runOneShot({
   // A Writable that is not a TTY keeps the spinner silent.
   const spinner = answerOnly ? new Spinner(new Writable({ write: (_c, _e, cb) => cb() })) : new Spinner();
   const history: ConversationMessage[] = [];
-  const answer = await runTurn(state, prompt, history, spinner, { answerOnly });
+  const answer = await runTurn(state, prompt, history, spinner, {
+    answerOnly,
+    confirmShell: state.sandboxOff ? async () => true : undefined,
+  });
   if (state.jobs) {
     try {
       await state.jobs.manager.shutdown();

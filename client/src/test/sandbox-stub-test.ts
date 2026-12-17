@@ -211,7 +211,7 @@ const base = join(tmpdir(), `slask-sandbox-stub-${Date.now()}`);
   console.log("PASS test6 — result formatting and error flags");
 }
 
-// ---- 7. role gating: chat may use it; restricted roles may not -------------
+// ---- 7. role gating: chat + worker may use it; restricted roles may not -----
 {
   const names = [sandboxTool()];
   const env = { ...process.env };
@@ -223,11 +223,12 @@ const base = join(tmpdir(), `slask-sandbox-stub-${Date.now()}`);
 
     process.env.SLASK_RALPH_DIR = "/tmp/run";
     process.env.SLASK_RALPH_ROLE = "worker";
-    assert.equal(roleMayCall("run_shell"), false, "workers use allow-listed run_command");
-    assert(!restrictToolsForRole(names).some((t) => t.function.name === "run_shell"));
+    assert.equal(roleMayCall("run_shell"), true, "worker has a host shell");
+    assert(restrictToolsForRole(names).some((t) => t.function.name === "run_shell"));
 
     process.env.SLASK_RALPH_ROLE = "checker";
     assert.equal(roleMayCall("run_shell"), false, "checker stays read-only");
+    assert(!restrictToolsForRole(names).some((t) => t.function.name === "run_shell"));
 
     process.env.SLASK_RALPH_ROLE = "splitter";
     assert.equal(roleMayCall("run_shell"), false);
@@ -235,7 +236,7 @@ const base = join(tmpdir(), `slask-sandbox-stub-${Date.now()}`);
   } finally {
     process.env = env;
   }
-  console.log("PASS test7 — run_shell is filtered for the restricted splitter role");
+  console.log("PASS test7 — run_shell allowed for chat + worker, filtered for checker/splitter");
 }
 
 // ---- 8. mount failure gets an actionable hint -------------------------------

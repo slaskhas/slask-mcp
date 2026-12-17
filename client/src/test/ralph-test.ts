@@ -254,6 +254,28 @@ async function main(): Promise<void> {
     console.log("PASS test6 — tools are role-gated (chat / worker / checker)");
   }
 
+  // -- test6b: run_shell gating (chat + worker may; checker/splitter may not) ---
+  {
+    const savedDir = process.env.SLASK_RALPH_DIR;
+    delete process.env.SLASK_RALPH_DIR;
+    try {
+      assert.equal(roleMayCall("run_shell"), true, "chat may call run_shell");
+    } finally {
+      if (savedDir === undefined) delete process.env.SLASK_RALPH_DIR;
+      else process.env.SLASK_RALPH_DIR = savedDir;
+    }
+    await asChild({ SLASK_RALPH_DIR: "/x", SLASK_RALPH_ROLE: "worker" }, async () =>
+      assert.equal(roleMayCall("run_shell"), true, "worker may call run_shell"),
+    );
+    await asChild({ SLASK_RALPH_DIR: "/x", SLASK_RALPH_ROLE: "checker" }, async () =>
+      assert.equal(roleMayCall("run_shell"), false, "checker may not"),
+    );
+    await asChild({ SLASK_RALPH_DIR: "/x", SLASK_RALPH_ROLE: "splitter" }, async () =>
+      assert.equal(roleMayCall("run_shell"), false, "splitter may not"),
+    );
+    console.log("PASS test6b — run_shell allowed for chat + worker only");
+  }
+
   // -- test7: run_command allow-list, no shell, tokenizer ---------------------
   {
     assert.deepEqual(tokenize(`git commit -m "a b" 'c d'`), ["git", "commit", "-m", "a b", "c d"]);
