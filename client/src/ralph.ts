@@ -1903,16 +1903,15 @@ export function requiredToolsForRole(): string[] | undefined {
 /**
  * Does this role get to use tool `name` at all?
  *
- * The splitter is read-only (its two files + split). Separately, the Docker
- * `run_shell` tool is chat-only: Ralph iterations already have their own
- * allow-listed `run_command`, and a checker must stay read-only. Otherwise the
- * checker would be handed the parent turn's full tool list and could execute
- * arbitrary shell commands, bypassing the allow-list.
+ * The splitter is read-only (its two files + split); the checker stays read-only
+ * too. `run_shell` is allowed for chat and the headless worker role: the worker/
+ * verifier/report children always run inside their own container, so a host
+ * shell there is no wider than the Docker sandbox.
  */
 export function roleMayCall(name: string): boolean {
   if (isJobChild()) return jobToolAllowed(name);
   const role = ralphRole();
-  if (name === "run_shell") return role === "chat";
+  if (name === "run_shell") return role === "chat" || role === "worker";
   return role !== "splitter" || SPLITTER_TOOLS.includes(name);
 }
 
